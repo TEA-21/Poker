@@ -1,0 +1,5 @@
+{
+  "name": "Poker Arena",
+  "description": "Mobile-first 6-max No-Limit Texas Hold'em private cash tables with local-CPU AI bots (CFR, TAG, LAG).",
+  "requestFramePermissions": []
+}
