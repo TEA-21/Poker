@@ -5,6 +5,7 @@ import { CONFIG } from "../config";
 import { CFRBot } from "../bot/cfrBot";
 import { LAGBot, TAGBot } from "../bot/heuristicBot";
 import { BaseBot } from "../bot/interface";
+import { NeuralBot } from "../bot/neuralBot";
 import { OpponentTracker } from "../bot/opponentModel";
 import { PokerTable, Street } from "../engine/game";
 
@@ -66,14 +67,20 @@ export class Room {
 export class RoomManager {
   public readonly rooms = new Map<string, Room>();
   private readonly checkpointPath: string | null;
+  private readonly neuralCheckpointPath: string | null;
 
-  constructor(checkpointPath?: string) {
+  constructor(checkpointPath?: string, neuralCheckpointPath?: string) {
     const resolved = checkpointPath ?? CONFIG.defaultCheckpointPath;
     this.checkpointPath = fs.existsSync(resolved) ? resolved : null;
+    const resolvedNeural = neuralCheckpointPath ?? CONFIG.defaultNeuralCheckpointPath;
+    this.neuralCheckpointPath = fs.existsSync(resolvedNeural) ? resolvedNeural : null;
   }
 
   private createBotInstance(botType: string): BaseBot {
     const kind = (botType || "cfr").toLowerCase().trim();
+    if (kind === "neural" || kind === "nn") {
+      return new NeuralBot(this.neuralCheckpointPath, 48);
+    }
     if (kind === "tag") {
       return new TAGBot(80);
     }
@@ -305,7 +312,8 @@ export class RoomManager {
           balanced: preferredSeat === undefined
         });
         room.bots.set(botId, this.createBotInstance(botType));
-        notice = `${botName} (${botType.toUpperCase()}) joined the table.`;
+        const label = botType === "neural" ? "NN" : botType.toUpperCase();
+        notice = `${botName} (${label}) joined the table.`;
       } else if (msgType === "remove_bot") {
         if (playerId !== room.hostPlayerId) {
           throw new Error("Only the host can remove bots.");

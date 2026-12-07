@@ -62,15 +62,15 @@ export class TAGBot implements BaseBot {
 
       const openThreshold =
         0.655 - 0.045 * pos - Math.max(-0.02, Math.min(0.02, -looseTable * 0.08));
-      let threebetThreshold = 0.73 - 0.02 * pos;
-      if (hyperAgg) threebetThreshold -= 0.085;
-      else if (heavyStealer) threebetThreshold -= 0.045;
+      let threebetThreshold = 0.695 - 0.025 * pos;
+      if (hyperAgg) threebetThreshold -= 0.075;
+      else if (heavyStealer) threebetThreshold -= 0.04;
       if (foldsTo3Bet) threebetThreshold -= 0.03;
-      const fourbetThreshold = manic3Bettor ? 0.69 : 0.79;
+      const fourbetThreshold = manic3Bettor ? 0.69 : 0.78;
 
       if (legal.canRaise) {
         if (table.raisesThisStreet === 0 && hu >= openThreshold) {
-          const size = Math.trunc(table.bigBlind * (pos === 2 ? 2.5 : 3.0));
+          const size = Math.trunc(table.bigBlind * (pos === 2 ? 2.5 : 2.8));
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
         }
         if (table.raisesThisStreet === 1 && hu >= threebetThreshold) {
@@ -80,16 +80,16 @@ export class TAGBot implements BaseBot {
         }
         if (
           table.raisesThisStreet === 1 &&
-          isBb &&
+          (isBb || pos === 2) &&
           heavyStealer &&
           hu >= 0.59 &&
           this.rng.next() < (hyperAgg ? 0.45 : 0.24)
         ) {
-          const size = Math.trunc(table.currentBet * 3.2);
+          const size = Math.trunc(table.currentBet * 3.1);
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
         }
         if (table.raisesThisStreet >= 2 && table.raisesThisStreet < 4 && hu >= fourbetThreshold) {
-          const size = Math.trunc(table.currentBet * 2.5);
+          const size = Math.trunc(table.currentBet * 2.45);
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
         }
       }
@@ -97,19 +97,19 @@ export class TAGBot implements BaseBot {
       if (legal.canCheck) return ["check", 0];
 
       if (isBb && table.raisesThisStreet === 1 && callBb <= 3.5) {
-        const bbThreshold = 0.535 + 0.025 * Math.max(0, callBb - 1.5) - (heavyStealer ? 0.03 : 0);
+        const bbThreshold = 0.54 + 0.025 * Math.max(0, callBb - 1.5) - (heavyStealer ? 0.03 : 0);
         if (hu >= bbThreshold) return ["call", 0];
       }
 
       if (table.raisesThisStreet >= 2) {
-        const defend3Bet = (pos === 2 ? 0.65 : 0.69) - (manic3Bettor ? 0.07 : 0);
+        const defend3Bet = (pos === 2 ? 0.63 : 0.67) - (manic3Bettor ? 0.06 : 0);
         if (hu >= defend3Bet && callBb <= 16) return ["call", 0];
         if (hu >= (manic3Bettor ? 0.71 : 0.78)) return ["call", 0];
         return ["fold", 0];
       }
 
-      const callCap = hu >= 0.72 ? table.bigBlind * 14 : table.bigBlind * 4.2;
-      if (hu >= openThreshold - 0.025 && toCall <= callCap) return ["call", 0];
+      const callCap = hu >= 0.72 ? table.bigBlind * 14 : table.bigBlind * 3.4;
+      if (hu >= openThreshold + 0.01 && toCall <= callCap) return ["call", 0];
       if (hu >= 0.78) return ["call", 0];
       return ["fold", 0];
     }
@@ -150,6 +150,17 @@ export class TAGBot implements BaseBot {
         }
         if (draw.drawFlag === 1 && (pos >= 1 || isPfa || this.rng.next() < 0.5)) {
           const bet = Math.trunc(table.pot * 0.55);
+          return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
+        }
+        if (
+          table.street === Street.RIVER &&
+          opponents === 1 &&
+          handState.effectiveCategory === 0 &&
+          (isPfa || pos === 2) &&
+          !villainManiac &&
+          this.rng.next() < 0.23
+        ) {
+          const bet = Math.trunc(table.pot * (this.rng.next() < 0.55 ? 0.68 : 0.92));
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
         }
         if (
@@ -221,7 +232,11 @@ export class TAGBot implements BaseBot {
       !villainManiac
         ? 0.06
         : 0;
-    if (eq + impliedBonus >= potOdds + 0.035 + pairPenalty + bluffCallDiscount) {
+    const weakAirPenalty =
+      handState.effectiveCategory === 0 && draw.drawFlag === 0 && toCall >= table.pot * 0.35 && !villainManiac
+        ? 0.06
+        : 0;
+    if (eq + impliedBonus >= potOdds + 0.045 + pairPenalty + weakAirPenalty + bluffCallDiscount) {
       return ["call", 0];
     }
 
@@ -288,30 +303,30 @@ export class LAGBot implements BaseBot {
         aggressor.foldTo3BetConfidence >= 0.25 &&
         aggressor.foldTo3BetPct > 0.58;
 
-      const openThreshold = 0.625 - 0.045 * pos - (tightTable ? 0.025 : 0);
-      let threebetThreshold = 0.69 - 0.025 * pos;
-      if (hyperAgg) threebetThreshold -= 0.08;
+      const openThreshold = (pos === 0 ? 0.64 : pos === 1 ? 0.585 : 0.53) - (tightTable ? 0.02 : 0);
+      let threebetThreshold = 0.685 - 0.025 * pos;
+      if (hyperAgg) threebetThreshold -= 0.075;
       else if (heavyStealer) threebetThreshold -= 0.04;
       if (foldsTo3Bet) threebetThreshold -= 0.035;
 
       if (legal.canRaise) {
         if (table.raisesThisStreet === 0 && hu >= openThreshold) {
-          const size = Math.trunc(table.bigBlind * (pos === 2 ? 2.4 : 2.8));
+          const size = Math.trunc(table.bigBlind * (pos === 2 ? 2.4 : 2.7));
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
         }
         if (
           table.raisesThisStreet === 1 &&
           (hu >= threebetThreshold ||
             ((pos === 2 || isBb) &&
-              hu >= 0.57 &&
-              this.rng.next() < (hyperAgg ? 0.42 : heavyStealer ? 0.3 : 0.2)))
+              hu >= 0.58 &&
+              this.rng.next() < (hyperAgg ? 0.4 : heavyStealer ? 0.28 : 0.18)))
         ) {
           const size = Math.trunc(table.currentBet * (isBb ? 3.2 : 2.9));
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
         }
         if (table.raisesThisStreet === 2) {
           const value4Bet = manic3Bettor ? 0.68 : 0.77;
-          const bluff4Bet = manic3Bettor && hu >= 0.58 && hu <= 0.64 && this.rng.next() < 0.26;
+          const bluff4Bet = manic3Bettor && hu >= 0.58 && hu <= 0.64 && this.rng.next() < 0.22;
           if (hu >= value4Bet || bluff4Bet) {
             const size = Math.trunc(table.currentBet * 2.45);
             return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, size))];
@@ -321,8 +336,8 @@ export class LAGBot implements BaseBot {
 
       if (legal.canCheck) return ["check", 0];
 
-      if (isBb && table.raisesThisStreet === 1 && callBb <= 3.8) {
-        const bbThreshold = 0.505 + 0.025 * Math.max(0, callBb - 1.5) - (heavyStealer ? 0.03 : 0);
+      if (isBb && table.raisesThisStreet === 1 && callBb <= 3.6) {
+        const bbThreshold = 0.52 + 0.025 * Math.max(0, callBb - 1.5) - (heavyStealer ? 0.03 : 0);
         if (hu >= bbThreshold) return ["call", 0];
       }
 
@@ -333,8 +348,8 @@ export class LAGBot implements BaseBot {
         return ["fold", 0];
       }
 
-      if (hu >= openThreshold - 0.025 && toCall <= table.bigBlind * 4.5) return ["call", 0];
-      if (hu >= 0.7 && toCall <= table.bigBlind * 14) return ["call", 0];
+      if (hu >= openThreshold + 0.005 && toCall <= table.bigBlind * 3.6) return ["call", 0];
+      if (hu >= 0.71 && toCall <= table.bigBlind * 14) return ["call", 0];
       if (hu >= 0.77) return ["call", 0];
       return ["fold", 0];
     }
@@ -366,7 +381,11 @@ export class LAGBot implements BaseBot {
           const bet = Math.trunc(table.pot * mult);
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
         }
-        if (isPfa && table.street === Street.FLOP && opponents <= 2 && this.rng.next() < 0.76) {
+        if (
+          isPfa &&
+          table.street === Street.FLOP &&
+          (opponents === 1 ? this.rng.next() < 0.68 : opponents === 2 && (eq >= 0.42 || draw.drawFlag === 1) && this.rng.next() < 0.48)
+        ) {
           const cbetMult = draw.boardPaired ? 0.38 : 0.52;
           const bet = Math.trunc(table.pot * cbetMult);
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
@@ -382,8 +401,20 @@ export class LAGBot implements BaseBot {
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
         }
         if (
+          table.street === Street.RIVER &&
+          opponents === 1 &&
+          handState.effectiveCategory === 0 &&
+          (isPfa || pos === 2) &&
+          !villainManiac &&
+          this.rng.next() < 0.28
+        ) {
+          const bet = Math.trunc(table.pot * (this.rng.next() < 0.5 ? 0.7 : 0.95));
+          return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
+        }
+        if (
           table.street !== Street.RIVER &&
-          (draw.drawFlag === 1 || (pos === 2 && !villainManiac && this.rng.next() < (tightTable ? 0.32 : 0.22)))
+          opponents === 1 &&
+          (draw.drawFlag === 1 || (pos === 2 && !villainManiac && this.rng.next() < (tightTable ? 0.28 : 0.18)))
         ) {
           const bet = Math.trunc(table.pot * 0.55);
           return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, bet))];
@@ -435,7 +466,11 @@ export class LAGBot implements BaseBot {
         ? -0.09
         : -0.04
       : 0;
-    if (eq + implied >= potOdds + 0.02 + bluffDiscount) {
+    const weakPenalty =
+      handState.effectiveCategory === 0 && draw.drawFlag === 0 && toCall >= table.pot * 0.35 && !villainManiac
+        ? 0.05
+        : 0;
+    if (eq + implied >= potOdds + 0.035 + weakPenalty + bluffDiscount) {
       return ["call", 0];
     }
     return ["fold", 0];

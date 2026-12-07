@@ -86,17 +86,30 @@ export class CFRBot implements BaseBot {
 
     if (table.street === Street.PREFLOP && !legal.canCheck && toCall > 0) {
       const bbCheapSteal = isBb && table.raisesThisStreet === 1 && callBb <= 3.5;
-      const trashFloor = bbCheapSteal ? 0.52 : pos === 0 ? 0.63 : pos === 1 ? 0.59 : 0.55;
+      const trashFloor = bbCheapSteal ? 0.52 : pos === 0 ? 0.62 : pos === 1 ? 0.58 : 0.54;
       if (eq < trashFloor) {
         return ["fold", 0];
       }
-      if (table.raisesThisStreet >= 2 && eq < 0.65) {
+      if (table.raisesThisStreet >= 2) {
         const manic =
           aggressor !== null &&
-          ((aggressor.threeBetConfidence >= 0.25 && aggressor.threeBetPct > 0.17) ||
-            (aggressor.confidence >= 0.35 && aggressor.pfr > 0.4));
-        if (!manic || eq < 0.58) {
+          ((aggressor.threeBetConfidence >= 0.25 && aggressor.threeBetPct > 0.16) ||
+            (aggressor.confidence >= 0.35 && aggressor.pfr > 0.38));
+        if (
+          legal.canRaise &&
+          table.raisesThisStreet === 2 &&
+          (eq >= (manic ? 0.7 : 0.75) ||
+            (pos === 2 && eq >= 0.65 && this.rng.next() < (manic ? 0.35 : 0.2)))
+        ) {
+          const fourBetTo = Math.trunc(table.currentBet * 2.45);
+          return ["raise", Math.max(legal.minRaiseTo, Math.min(legal.maxRaiseTo, fourBetTo))];
+        }
+        const defendFloor = manic ? 0.56 : pos === 2 ? 0.59 : 0.63;
+        if (eq < defendFloor) {
           return ["fold", 0];
+        }
+        if (callBb <= 16 && eq >= defendFloor) {
+          return ["call", 0];
         }
       }
     }

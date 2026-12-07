@@ -4,6 +4,7 @@ import { positionBucket, preflopStrength, evaluateHeroHandState } from "./abstra
 import { CFRBot } from "./cfrBot";
 import { LAGBot, RandomBot, TAGBot } from "./heuristicBot";
 import { BaseBot } from "./interface";
+import { NeuralBot } from "./neuralBot";
 import { OpponentTracker } from "./opponentModel";
 
 class ExploitProBot implements BaseBot {
@@ -64,6 +65,7 @@ class ExploitProBot implements BaseBot {
 
 function makeBot(kind: string, checkpoint: string, seed: number): BaseBot {
   const k = kind.toLowerCase().trim();
+  if (k === "neural" || k === "nn") return new NeuralBot("checkpoints/neural_policy.json", 32, seed);
   if (k === "cfr") return new CFRBot(checkpoint, 32, seed);
   if (k === "tag") return new TAGBot(32, seed);
   if (k === "lag") return new LAGBot(28, seed);
@@ -190,8 +192,9 @@ if (process.argv[1]?.endsWith("arena.ts")) {
   const hands = Number(getArg("--hands", "800"));
   const lineup = getArg("--lineup", "cfr,tag,lag,cfr,tag,random").split(",");
   const checkpoint = getArg("--checkpoint", "checkpoints/cfr_policy.json");
+  const seed = Number(getArg("--seed", "123"));
 
-  const { results, meta } = runBenchmark({ lineup, hands, checkpoint });
+  const { results, meta } = runBenchmark({ lineup, hands, checkpoint, seed });
   console.log(`Completed ${meta.hands} hands in ${meta.elapsedSec}s (${meta.handsPerSec} hands/s)`);
   console.log("Seat/Bot       Net Chips    bb/100    VPIP%     PFR%   DeepShoves");
   console.log("-".repeat(66));

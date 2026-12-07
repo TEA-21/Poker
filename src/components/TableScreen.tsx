@@ -21,6 +21,11 @@ const SUIT_SYMBOL: Record<string, string> = {
   c: "♣"
 };
 
+function formatStreetLabel(street: string): string {
+  if (!street) return "";
+  return street.charAt(0).toUpperCase() + street.slice(1).toLowerCase();
+}
+
 function renderLogText(text: string): React.ReactNode {
   const match = text.match(/^(Flop:|Turn:|River:)\s+(.+)$/);
   if (!match) return text;
@@ -28,7 +33,7 @@ function renderLogText(text: string): React.ReactNode {
   const cards = match[2].trim().split(/\s+/);
   return (
     <>
-      {prefix}{" "}
+      <span className="log-deal-prefix">{prefix}</span>{" "}
       {cards.map((code, idx) => {
         if (code.length !== 2) return <span key={idx}>{code} </span>;
         const rank = code[0] === "T" ? "10" : code[0];
@@ -38,7 +43,7 @@ function renderLogText(text: string): React.ReactNode {
         return (
           <span
             key={idx}
-            className={`log-card ${isRed ? "log-card-red" : "log-card-ink"}`}
+            className={`log-card-token mono ${isRed ? "log-card-red" : "log-card-ink"}`}
           >
             {rank}
             {symbol}
@@ -58,7 +63,7 @@ export const TableScreen: React.FC<TableScreenProps> = ({
   onLeave
 }) => {
   const { table } = roomState;
-  const [botType, setBotType] = useState<"cfr" | "tag" | "lag">("cfr");
+  const [botType, setBotType] = useState<"neural" | "cfr" | "tag" | "lag">("neural");
   const [copied, setCopied] = useState(false);
   const [remaining, setRemaining] = useState(roomState.turn_remaining_seconds);
   const [logOpen, setLogOpen] = useState(false);
@@ -219,45 +224,71 @@ export const TableScreen: React.FC<TableScreenProps> = ({
     <div className="table-shell">
       <header className="top-bar">
         <div className="top-left">
-          <button type="button" className="room-code-pill" onClick={handleCopyCode}>
-            <span className="code-label">ROOM</span>
-            <strong>{roomState.room_code}</strong>
+          <button
+            type="button"
+            className="room-code-trigger"
+            onClick={handleCopyCode}
+            title="Copy room code"
+          >
+            <span className="code-label">Table</span>
+            <strong className="mono">{roomState.room_code}</strong>
             <span className="copy-hint">{copied ? "Copied" : "Copy"}</span>
           </button>
-          <span className="blinds-pill">
+
+          <span className="meta-sep" aria-hidden="true">
+            ·
+          </span>
+
+          <span className="meta-item mono">
             {table.small_blind}/{table.big_blind}
           </span>
+
           {table.hand_number > 0 && (
-            <span className="hand-pill">
-              #{table.hand_number} · {table.street}
-            </span>
+            <>
+              <span className="meta-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="meta-item meta-street">
+                <span className="mono">#{table.hand_number}</span> {formatStreetLabel(table.street)}
+              </span>
+            </>
           )}
-          <span
-            className={`conn-dot ${connected ? "online" : "offline"}`}
-            aria-label={connected ? "Connected" : "Reconnecting"}
-          />
+
+          {!connected && (
+            <>
+              <span className="meta-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="conn-warning" role="status">
+                Reconnecting
+              </span>
+            </>
+          )}
         </div>
 
         <div className="top-right">
           {roomState.is_host && (
             <div className="host-controls">
-              <select
-                value={botType}
-                onChange={(e) => setBotType(e.target.value as "cfr" | "tag" | "lag")}
-                aria-label="Bot style"
-              >
-                <option value="cfr">CFR Bot</option>
-                <option value="tag">TAG Bot</option>
-                <option value="lag">LAG Bot</option>
-              </select>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={occupiedCount >= table.max_seats}
-                onClick={() => sendMessage({ type: "add_bot", bot_type: botType })}
-              >
-                + Bot
-              </button>
+              <div className="bot-adder">
+                <select
+                  value={botType}
+                  onChange={(e) => setBotType(e.target.value as "neural" | "cfr" | "tag" | "lag")}
+                  aria-label="Bot style"
+                >
+                  <option value="neural">Neural Bot</option>
+                  <option value="cfr">CFR Bot</option>
+                  <option value="tag">TAG Bot</option>
+                  <option value="lag">LAG Bot</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={occupiedCount >= table.max_seats}
+                  onClick={() => sendMessage({ type: "add_bot", bot_type: botType })}
+                >
+                  + Bot
+                </button>
+              </div>
               {showDealButton && (
                 <button
                   type="button"
@@ -271,7 +302,7 @@ export const TableScreen: React.FC<TableScreenProps> = ({
               )}
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
+                className="btn btn-quiet btn-sm"
                 disabled={!canEditSettings}
                 title={canEditSettings ? "Table blinds & buy-in" : "Available between hands"}
                 onClick={openSettings}
@@ -280,47 +311,54 @@ export const TableScreen: React.FC<TableScreenProps> = ({
               </button>
             </div>
           )}
-          {yourSeat && (
+
+          <div className="toolbar-divider" aria-hidden="true" />
+
+          <div className="utility-controls">
+            {yourSeat && (
+              <button
+                type="button"
+                className={`btn btn-sm ${yourSeat.sitting_out ? "btn-primary" : "btn-quiet"}`}
+                onClick={() => sendMessage({ type: "sit_out" })}
+              >
+                {yourSeat.sitting_out ? "Sit In" : "Sit Out"}
+              </button>
+            )}
             <button
               type="button"
-              className={`btn btn-sm ${yourSeat.sitting_out ? "btn-primary" : "btn-ghost"}`}
-              onClick={() => sendMessage({ type: "sit_out" })}
+              className={`btn btn-sm ${statsOpen ? "btn-quiet-active" : "btn-quiet"}`}
+              aria-expanded={statsOpen}
+              onClick={() => {
+                setStatsOpen((v) => !v);
+                setLogOpen(false);
+              }}
             >
-              {yourSeat.sitting_out ? "Sit In" : "Sit Out"}
+              Stats
             </button>
-          )}
-          <button
-            type="button"
-            className={`btn btn-sm ${statsOpen ? "btn-secondary" : "btn-ghost"}`}
-            onClick={() => {
-              setStatsOpen((v) => !v);
-              setLogOpen(false);
-            }}
-          >
-            Stats
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${logOpen ? "btn-secondary" : "btn-ghost"}`}
-            onClick={() => {
-              setLogOpen((v) => !v);
-              setStatsOpen(false);
-            }}
-          >
-            Log
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${sfxEnabled ? "btn-ghost" : "btn-secondary"}`}
-            onClick={handleToggleSfx}
-            aria-label={sfxEnabled ? "Mute table sounds" : "Enable table sounds"}
-            title={sfxEnabled ? "Sound on" : "Sound muted"}
-          >
-            {sfxEnabled ? "SFX" : "Muted"}
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onLeave}>
-            Leave
-          </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${logOpen ? "btn-quiet-active" : "btn-quiet"}`}
+              aria-expanded={logOpen}
+              onClick={() => {
+                setLogOpen((v) => !v);
+                setStatsOpen(false);
+              }}
+            >
+              Log
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${sfxEnabled ? "btn-quiet" : "btn-quiet-active"}`}
+              onClick={handleToggleSfx}
+              aria-label={sfxEnabled ? "Mute table sounds" : "Enable table sounds"}
+              title={sfxEnabled ? "Sound on" : "Sound muted"}
+            >
+              {sfxEnabled ? "SFX" : "Muted"}
+            </button>
+            <button type="button" className="btn btn-quiet btn-sm btn-leave" onClick={onLeave}>
+              Leave
+            </button>
+          </div>
         </div>
       </header>
 
@@ -331,55 +369,78 @@ export const TableScreen: React.FC<TableScreenProps> = ({
       )}
 
       <main className="felt-stage">
-        <div className="poker-felt">
-          <div className="felt-center">
-            <div className="pot-badge">
-              <span>POT</span>
-              <strong>{table.pot.toLocaleString()}</strong>
-            </div>
-
-            <div className="community-row">
-              {table.community_cards.map((code, i) => (
-                <PlayingCard key={`${code}-${i}`} code={code} />
-              ))}
-            </div>
-
-            {table.street === "SHOWDOWN" && table.last_awards.length > 0 && (
-              <div className="award-banner">
-                {table.last_awards.map((a, idx) => {
-                  const names = a.winner_seats
-                    .map((sIdx) => table.seats[sIdx]?.name ?? `Seat ${sIdx + 1}`)
-                    .join(", ");
-                  return (
-                    <div key={idx}>
-                      <strong>{names}</strong> won {a.pot_amount.toLocaleString()} ({a.hand_name})
-                    </div>
-                  );
-                })}
+        <div className="poker-table-outer">
+          <div className="poker-felt">
+            <div className="felt-betting-line" aria-hidden="true" />
+            <div className="felt-center">
+              <div className="pot-readout">
+                <svg className="pot-chips-svg" viewBox="0 0 22 20" fill="none" aria-hidden="true">
+                  <ellipse cx="11" cy="14.5" rx="8" ry="3.5" fill="#9c6c18" stroke="#181410" strokeWidth="1" />
+                  <ellipse cx="11" cy="11" rx="8" ry="3.5" fill="#c78d24" stroke="#181410" strokeWidth="1" />
+                  <ellipse cx="11" cy="7.5" rx="8" ry="3.5" fill="#e2ad42" stroke="#181410" strokeWidth="1" />
+                  <ellipse cx="11" cy="7.5" rx="4.5" ry="1.8" stroke="#181410" strokeWidth="0.9" strokeDasharray="2 1.8" />
+                </svg>
+                <span className="pot-label">Pot</span>
+                <strong className="pot-amount mono">{table.pot.toLocaleString()}</strong>
               </div>
-            )}
-          </div>
 
-          {seatsRotated.map(({ visualPos, actualIdx, seat }) => (
-            <SeatNode
-              key={actualIdx}
-              seat={seat}
-              seatIdx={visualPos}
-              actualIdx={actualIdx}
-              isDealer={table.dealer_seat === actualIdx}
-              isActionSeat={table.action_seat === actualIdx}
-              isYou={table.viewer_seat === actualIdx}
-              isWinner={winnerSeats.has(actualIdx)}
-              isHostViewer={roomState.is_host}
-              showBet={table.street !== "SHOWDOWN"}
-              viewerHandName={table.viewer_hand_name}
-              remainingSeconds={remaining}
-              onRemoveBot={(pid) => sendMessage({ type: "remove_bot", player_id: pid })}
-              onSeatBot={(idx) =>
-                sendMessage({ type: "add_bot", bot_type: botType, seat_idx: idx })
-              }
-            />
-          ))}
+              <div className="community-row" aria-label="Community cards">
+                {table.community_cards.length > 0 ? (
+                  table.community_cards.map((code, i) => (
+                    <PlayingCard key={`${code}-${i}`} code={code} index={i} />
+                  ))
+                ) : (
+                  <div className="community-slots" aria-hidden="true">
+                    <span className="board-slot" />
+                    <span className="board-slot" />
+                    <span className="board-slot" />
+                    <span className="board-slot" />
+                    <span className="board-slot" />
+                  </div>
+                )}
+              </div>
+
+              {table.street === "SHOWDOWN" && table.last_awards.length > 0 && (
+                <div className="award-banner">
+                  {table.last_awards.map((a, idx) => {
+                    const names = a.winner_seats
+                      .map((sIdx) => table.seats[sIdx]?.name ?? `Seat ${sIdx + 1}`)
+                      .join(", ");
+                    return (
+                      <div key={idx} className="award-line">
+                        <strong>{names}</strong>
+                        <span> won </span>
+                        <span className="mono award-amount">{a.pot_amount.toLocaleString()}</span>
+                        <span className="award-hand"> · {a.hand_name}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {seatsRotated.map(({ visualPos, actualIdx, seat }) => (
+              <SeatNode
+                key={actualIdx}
+                seat={seat}
+                seatIdx={visualPos}
+                actualIdx={actualIdx}
+                isDealer={table.dealer_seat === actualIdx}
+                isActionSeat={table.action_seat === actualIdx}
+                isYou={table.viewer_seat === actualIdx}
+                isWinner={winnerSeats.has(actualIdx)}
+                isHostViewer={roomState.is_host}
+                showBet={table.street !== "SHOWDOWN"}
+                viewerHandName={table.viewer_hand_name}
+                remainingSeconds={remaining}
+                turnTimeoutSeconds={roomState.turn_timeout_seconds}
+                onRemoveBot={(pid) => sendMessage({ type: "remove_bot", player_id: pid })}
+                onSeatBot={(idx) =>
+                  sendMessage({ type: "add_bot", bot_type: botType, seat_idx: idx })
+                }
+              />
+            ))}
+          </div>
         </div>
 
         {(logOpen || statsOpen) && (
@@ -407,11 +468,11 @@ export const TableScreen: React.FC<TableScreenProps> = ({
             </div>
             <div className="log-list" ref={logListRef}>
               {table.action_log.length === 0 ? (
-                <div className="log-empty">No actions yet</div>
+                <div className="log-empty">No actions recorded yet.</div>
               ) : (
                 table.action_log.map((entry, idx) => (
                   <div key={idx} className="log-entry">
-                    <span className="log-street">{entry.street.slice(0, 3)}</span>
+                    <span className="log-street mono">{entry.street.slice(0, 3)}</span>
                     <span className="log-text">{renderLogText(entry.text)}</span>
                   </div>
                 ))
@@ -423,7 +484,7 @@ export const TableScreen: React.FC<TableScreenProps> = ({
         {statsOpen && (
           <aside className="log-drawer stats-drawer" aria-label="Session table stats">
             <div className="log-header">
-              <span>Table HUD & P/L</span>
+              <span>Table HUD &amp; Session P/L</span>
               <button
                 type="button"
                 className="btn-remove-bot"
@@ -453,12 +514,14 @@ export const TableScreen: React.FC<TableScreenProps> = ({
                         <td>
                           <span className="stats-name">{s.name}</span>
                           {s.is_bot && (
-                            <span className="badge-bot">{s.bot_type.toUpperCase()}</span>
+                            <span className="stats-role mono">
+                              {s.bot_type === "neural" ? "NN" : s.bot_type.toUpperCase()}
+                            </span>
                           )}
                         </td>
-                        <td>{st && st.hands > 0 ? `${st.vpip}%` : "—"}</td>
-                        <td>{st && st.hands > 0 ? `${st.pfr}%` : "—"}</td>
-                        <td className={netClass}>
+                        <td className="mono">{st && st.hands > 0 ? `${st.vpip}%` : "—"}</td>
+                        <td className="mono">{st && st.hands > 0 ? `${st.pfr}%` : "—"}</td>
+                        <td className={`mono ${netClass}`}>
                           {net > 0 ? `+${net.toLocaleString()}` : net.toLocaleString()}
                         </td>
                       </tr>
@@ -499,12 +562,13 @@ export const TableScreen: React.FC<TableScreenProps> = ({
                 ×
               </button>
             </div>
-            <div className="lobby-form">
+            <div className="settings-body lobby-form">
               <div className="field-grid">
                 <label>
-                  Small Blind
+                  <span>Small Blind</span>
                   <input
                     type="number"
+                    className="mono"
                     min={1}
                     value={sbInput}
                     onChange={(e) => setSbInput(e.target.value)}
@@ -512,9 +576,10 @@ export const TableScreen: React.FC<TableScreenProps> = ({
                   />
                 </label>
                 <label>
-                  Big Blind
+                  <span>Big Blind</span>
                   <input
                     type="number"
+                    className="mono"
                     min={2}
                     value={bbInput}
                     onChange={(e) => setBbInput(e.target.value)}
@@ -523,9 +588,10 @@ export const TableScreen: React.FC<TableScreenProps> = ({
                 </label>
               </div>
               <label>
-                Starting Stack / Rebuy
+                <span>Starting Stack / Rebuy</span>
                 <input
                   type="number"
+                  className="mono"
                   min={20}
                   value={stackInput}
                   onChange={(e) => setStackInput(e.target.value)}
@@ -535,13 +601,13 @@ export const TableScreen: React.FC<TableScreenProps> = ({
               <div className="settings-actions">
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-quiet btn-sm"
                   onClick={() => setSettingsOpen(false)}
                 >
                   Cancel
                 </button>
                 <button type="submit" className="btn btn-primary btn-sm">
-                  Apply
+                  Apply Stakes
                 </button>
               </div>
             </div>

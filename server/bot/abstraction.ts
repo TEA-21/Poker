@@ -13,6 +13,8 @@ export interface DrawInfo {
   drawEquityBonus: number;
   boardPaired: boolean;
   boardMonotone: boolean;
+  boardFourFlush: boolean;
+  boardFourStraight: boolean;
 }
 
 export interface RangeContext {
@@ -138,13 +140,16 @@ export function estimateRangeContext(
 ): RangeContext {
   let preflopRaises = 0;
   let oppPostflopBets = 0;
+  let sawPreflopCallBeforeRaise = false;
   for (const [st, sIdx, act] of table.actionHistory) {
-    if (act === "raise" || act === "bet") {
-      if (st === Street.PREFLOP) {
+    if (st === Street.PREFLOP) {
+      if (act === "call" && preflopRaises === 0) {
+        sawPreflopCallBeforeRaise = true;
+      } else if (act === "raise" || act === "bet") {
         preflopRaises += 1;
-      } else if (sIdx !== seatIdx) {
-        oppPostflopBets += 1;
       }
+    } else if ((act === "raise" || act === "bet") && sIdx !== seatIdx) {
+      oppPostflopBets += 1;
     }
   }
 
@@ -154,18 +159,41 @@ export function estimateRangeContext(
 
   const seat = table.seats[seatIdx];
   const toCall = seat ? Math.max(0, table.currentBet - seat.betThisStreet) : 0;
+  const bb = Math.max(1, table.bigBlind);
+  const betInBb = table.currentBet / bb;
+  const potBeforeBet = Math.max(bb, table.pot - toCall);
+  const isIsoOverLimp =
+    table.street === Street.PREFLOP && preflopRaises === 1 && toCall > 0 && sawPreflopCallBeforeRaise;
+  const isDeepPreflopShove =
+    table.street === Street.PREFLOP &&
+    toCall > 0 &&
+    (betInBb >= 22 || (seat !== null && toCall >= seat.stack * 0.65));
+  const isOversizedPreflopOpen =
+    table.street === Street.PREFLOP &&
+    preflopRaises === 1 &&
+    toCall > 0 &&
+    !isDeepPreflopShove &&
+    betInBb >= 4.0;
   const facingLargeBet = toCall > 0 && toCall >= table.pot * 0.55;
+  const facingBigPostflop =
+    table.street !== Street.PREFLOP &&
+    toCall > 0 &&
+    ((seat !== null && toCall >= seat.stack * 0.6) || toCall >= potBeforeBet * 1.25);
   const facingPostflopRaise =
     table.street !== Street.PREFLOP && table.raisesThisStreet >= 2 && toCall > 0;
 
   let postflopFilter = 0;
   if (table.street === Street.FLOP) {
-    if (facingPostflopRaise || oppPostflopBets >= 2) postflopFilter = 2;
-    else if (oppPostflopBets >= 1 && toCall > 0) postflopFilter = 1;
+    if (facingPostflopRaise || oppPostflopBets >= 2 || facingBigPostflop) {
+      postflopFilter = 2;
+    } else if (oppPostflopBets >= 1 && toCall > 0) {
+      postflopFilter = 1;
+    }
   } else if (table.street === Street.TURN || table.street === Street.RIVER) {
     if (
       oppPostflopBets >= 2 ||
       facingPostflopRaise ||
+      facingBigPostflop ||
       (table.street === Street.RIVER && facingLargeBet)
     ) {
       postflopFilter = 2;
@@ -174,26 +202,171 @@ export function estimateRangeContext(
     }
   }
 
+  if (isDeepPreflopShove) {
+    const baseShoveFrac = preflopRaises <= 1 ? 0.16 : preflopRaises === 2 ? 0.12 : 0.09;
+    if (isIsoOverLimp && aggressor && aggressor.isoLimpConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.isoLimpConfidence);
+      const observedIso = Math.max(
+        0.04,
+        Math.min(0.95, Math.max(aggressor.preflopShovePct * 1.25, aggressor.largeIsoLimpPct * 1.05))
+      );
+      rangeTopFrac = (1 - conf) * baseShoveFrac + conf * observedIso;
+    } else if (preflopRaises >= 3 && aggressor && aggressor.fourBetConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.fourBetConfidence);
+      const openRange = Math.max(
+        0.28,
+        Math.min(0.95, Math.max(aggressor.pfr * 1.45, aggressor.stealPct))
+      );
+      const uncond4B = Math.max(
+        0.04,
+        Math.min(0.92, Math.max(aggressor.preflopShovePct * 0.95, openRange * aggressor.fourBetPct * 1.15))
+      );
+      rangeTopFrac = (1 - conf) * baseShoveFrac + conf * uncond4B;
+    } else if (preflopRaises === 2 && aggressor && aggressor.threeBetConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.threeBetConfidence);
+      const uncond3B = Math.max(
+        0.04,
+        Math.min(0.92, Math.max(aggressor.preflopShovePct * 1.1, aggressor.threeBetPct * 1.05))
+      );
+      rangeTopFrac = (1 - conf) * baseShoveFrac + conf * uncond3B;
+    } else if (aggressor && aggressor.preflopShoveConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.preflopShoveConfidence);
+      const scale = preflopRaises <= 1 ? 1.25 : preflopRaises === 2 ? 1.1 : 0.95;
+      const observedShove = Math.max(0.04, Math.min(0.92, aggressor.preflopShovePct * scale));
+      rangeTopFrac = (1 - conf) * baseShoveFrac + conf * observedShove;
+    } else {
+      rangeTopFrac = baseShoveFrac;
+    }
+    rangeTopFrac = Math.max(0.04, Math.min(0.95, rangeTopFrac));
+    return { potType: 2, rangeTopFrac, postflopFilter, oppPostflopBets };
+  }
+
+  if (isOversizedPreflopOpen) {
+    const baseLargeFrac = Math.max(0.18, Math.min(0.36, 0.36 - (betInBb - 4.0) * 0.02));
+    if (isIsoOverLimp && aggressor && aggressor.isoLimpConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.isoLimpConfidence);
+      const observedIso = Math.max(0.06, Math.min(0.95, aggressor.largeIsoLimpPct * 1.05));
+      rangeTopFrac = (1 - conf) * baseLargeFrac + conf * observedIso;
+    } else if (aggressor && aggressor.largeOpenConfidence >= 0.25) {
+      const conf = Math.min(1, aggressor.largeOpenConfidence);
+      const observedLarge = Math.max(0.06, Math.min(0.92, aggressor.largeOpenPct * 1.05));
+      rangeTopFrac = (1 - conf) * baseLargeFrac + conf * observedLarge;
+    } else {
+      rangeTopFrac = baseLargeFrac;
+    }
+    rangeTopFrac = Math.max(0.06, Math.min(0.95, rangeTopFrac));
+    return { potType: 1, rangeTopFrac, postflopFilter, oppPostflopBets };
+  }
+
   if (aggressor && aggressor.confidence >= 0.3) {
     const conf = aggressor.confidence;
-    if (aggressor.pfr > 0.28) {
-      rangeTopFrac += Math.min(0.3, (aggressor.pfr - 0.22) * 0.9 * conf);
-    } else if (aggressor.pfr < 0.14) {
-      rangeTopFrac -= Math.min(0.08, (0.14 - aggressor.pfr) * 0.7 * conf);
+    if (preflopRaises >= 3) {
+      if (aggressor.fourBetConfidence >= 0.25) {
+        const fbConf = Math.min(1, aggressor.fourBetConfidence);
+        const openRange = Math.max(
+          0.28,
+          Math.min(0.95, Math.max(aggressor.pfr * 1.45, aggressor.stealPct))
+        );
+        const uncond4Bet = Math.max(0.05, Math.min(0.92, openRange * aggressor.fourBetPct * 1.15));
+        rangeTopFrac = (1 - fbConf) * rangeTopFrac + fbConf * uncond4Bet;
+      }
+    } else if (preflopRaises === 2) {
+      if (aggressor.threeBetConfidence >= 0.25) {
+        const tbConf = Math.min(1, aggressor.threeBetConfidence);
+        const observed3Bet = Math.max(0.06, Math.min(0.92, aggressor.threeBetPct * 1.08));
+        rangeTopFrac = (1 - tbConf) * rangeTopFrac + tbConf * observed3Bet;
+      } else if (aggressor.pfr > 0.35) {
+        rangeTopFrac += Math.min(0.18, (aggressor.pfr - 0.3) * 0.45 * conf);
+      }
+    } else if (isIsoOverLimp && aggressor.isoLimpConfidence >= 0.25) {
+      const isoConf = Math.min(1, aggressor.isoLimpConfidence);
+      const observedIso = Math.max(0.12, Math.min(0.95, aggressor.isoLimpPct * 1.05));
+      rangeTopFrac = (1 - isoConf) * rangeTopFrac + isoConf * observedIso;
+    } else {
+      if (aggressor.pfr > 0.28) {
+        rangeTopFrac += Math.min(0.35, (aggressor.pfr - 0.22) * 0.95 * conf);
+      } else if (aggressor.pfr < 0.14) {
+        rangeTopFrac -= Math.min(0.08, (0.14 - aggressor.pfr) * 0.7 * conf);
+      }
     }
-    if (potType === 2 && aggressor.threeBetPct > 0.14 && aggressor.threeBetConfidence >= 0.25) {
-      rangeTopFrac += Math.min(
-        0.28,
-        (aggressor.threeBetPct - 0.12) * 0.9 * aggressor.threeBetConfidence
-      );
-    }
-    if ((aggressor.af > 2.5 || aggressor.pfr > 0.44) && conf >= 0.4) {
-      postflopFilter = Math.max(0, postflopFilter - 1);
+    const isLateRaise =
+      (table.street === Street.TURN || table.street === Street.RIVER) && facingPostflopRaise;
+    const hyperLateAggro =
+      isLateRaise &&
+      ((aggressor.checkRaisePct > 0.32 && aggressor.checkRaiseConfidence >= 0.3) ||
+        (aggressor.lateRaisePct > 0.32 && aggressor.lateRaiseConfidence >= 0.3));
+    const stealthLateAggro =
+      isLateRaise &&
+      ((aggressor.checkRaisePct > 0.2 && aggressor.checkRaiseConfidence >= 0.3) ||
+        (aggressor.lateRaisePct > 0.2 && aggressor.lateRaiseConfidence >= 0.3));
+    const smallFlopSpam =
+      table.street === Street.FLOP &&
+      toCall > 0 &&
+      toCall <= potBeforeBet * 0.45 &&
+      !facingPostflopRaise &&
+      oppPostflopBets <= 1 &&
+      ((aggressor.donkBetPct > 0.36 && aggressor.donkBetConfidence >= 0.3) ||
+        (aggressor.cbetPct > 0.74 && conf >= 0.35));
+    const facingRiverBig =
+      table.street === Street.RIVER &&
+      toCall > 0 &&
+      (facingBigPostflop || toCall >= potBeforeBet * 1.1 || (seat !== null && toCall >= seat.stack * 0.45));
+    const hyperRiverBigBet =
+      facingRiverBig &&
+      aggressor.riverBigBetConfidence >= 0.3 &&
+      aggressor.riverBigBetPct > 0.4;
+    const looseRiverBigBet =
+      facingRiverBig &&
+      aggressor.riverBigBetConfidence >= 0.3 &&
+      aggressor.riverBigBetPct > 0.26;
+    if (facingBigPostflop || facingRiverBig) {
+      const hyperBigBet =
+        hyperRiverBigBet ||
+        (aggressor.postflopBigBetConfidence >= 0.3 && aggressor.postflopBigBetPct > 0.28);
+      const looseBigBet =
+        looseRiverBigBet ||
+        (aggressor.postflopBigBetConfidence >= 0.3 && aggressor.postflopBigBetPct > 0.18);
+      if (hyperBigBet || hyperLateAggro) {
+        postflopFilter = 0;
+      } else if (looseBigBet || stealthLateAggro) {
+        postflopFilter = Math.max(0, postflopFilter - 1);
+      }
+    } else {
+      const hyperPostflopAggro =
+        hyperLateAggro ||
+        smallFlopSpam ||
+        (aggressor.postflopRaisePct > 0.34 && aggressor.postflopRaiseConfidence >= 0.35) ||
+        (aggressor.af > 4.2 && conf >= 0.4) ||
+        (aggressor.pfr > 0.52 && aggressor.af > 3.0 && conf >= 0.4);
+      if (hyperPostflopAggro) {
+        postflopFilter = 0;
+      } else if (
+        stealthLateAggro ||
+        ((aggressor.af > 2.5 ||
+          aggressor.pfr > 0.44 ||
+          (aggressor.postflopRaisePct > 0.22 && aggressor.postflopRaiseConfidence >= 0.35)) &&
+          conf >= 0.4)
+      ) {
+        postflopFilter = Math.max(0, postflopFilter - 1);
+      }
     }
   }
 
-  rangeTopFrac = Math.max(0.1, Math.min(0.95, rangeTopFrac));
+  rangeTopFrac = Math.max(0.05, Math.min(0.95, rangeTopFrac));
   return { potType, rangeTopFrac, postflopFilter, oppPostflopBets };
+}
+
+function hasFourCardStraight(boardRankMask: number): boolean {
+  let mask = boardRankMask;
+  if ((mask & (1 << 14)) !== 0) mask |= 1 << 1;
+  for (let low = 1; low <= 10; low++) {
+    let cnt = 0;
+    for (let offset = 0; offset < 5; offset++) {
+      if ((mask & (1 << (low + offset))) !== 0) cnt += 1;
+    }
+    if (cnt >= 4) return true;
+  }
+  return false;
 }
 
 export function analyzeDrawAndTexture(
@@ -203,15 +376,20 @@ export function analyzeDrawAndTexture(
   if (communityCards.length < 3 || communityCards.length >= 5) {
     const boardSuitCounts = [0, 0, 0, 0];
     const boardRankCounts = new Int32Array(15);
+    let boardRankMask = 0;
     for (const c of communityCards) {
       boardSuitCounts[cardSuit(c)] += 1;
-      boardRankCounts[cardRank(c)] += 1;
+      const r = cardRank(c);
+      boardRankCounts[r] += 1;
+      boardRankMask |= 1 << r;
     }
     let boardPaired = false;
     for (let r = 2; r <= 14; r++) {
       if (boardRankCounts[r] >= 2) boardPaired = true;
     }
     const boardMonotone = boardSuitCounts.some((cnt) => cnt >= 3);
+    const boardFourFlush = boardSuitCounts.some((cnt) => cnt >= 4);
+    const boardFourStraight = communityCards.length >= 4 && hasFourCardStraight(boardRankMask);
     return {
       hasFlushDraw: false,
       hasOesd: false,
@@ -219,7 +397,9 @@ export function analyzeDrawAndTexture(
       drawFlag: 0,
       drawEquityBonus: 0,
       boardPaired,
-      boardMonotone
+      boardMonotone,
+      boardFourFlush,
+      boardFourStraight
     };
   }
 
@@ -300,6 +480,8 @@ export function analyzeDrawAndTexture(
     }
   }
   const boardMonotone = boardSuitCounts.some((cnt) => cnt >= 3);
+  const boardFourFlush = boardSuitCounts.some((cnt) => cnt >= 4);
+  const boardFourStraight = communityCards.length >= 4 && hasFourCardStraight(boardRankMask);
   const drawFlag = hasFlushDraw || hasOesd ? 1 : 0;
 
   return {
@@ -309,7 +491,9 @@ export function analyzeDrawAndTexture(
     drawFlag,
     drawEquityBonus,
     boardPaired,
-    boardMonotone
+    boardMonotone,
+    boardFourFlush,
+    boardFourStraight
   };
 }
 
@@ -362,7 +546,7 @@ export function estimateEquity(
   rangeTopFrac = 1.0,
   postflopFilter = 0
 ): number {
-  if (communityCards.length === 0) {
+  if (communityCards.length === 0 && rangeTopFrac >= 0.95) {
     const huEq = preflopStrength(holeCards);
     const opp = Math.max(1, numOpponents);
     if (opp === 1) return huEq;
@@ -399,8 +583,10 @@ export function estimateEquity(
     for (let k = 0; k < avail; k++) deck[k] = baseDeck[k];
 
     const oppCards: number[] = [];
+    const pairTries = Math.min(24, Math.max(7, Math.ceil(2.5 / Math.max(0.08, rangeTopFrac))));
     for (let j = 0; j < oppCount; j++) {
-      const doPostFilter = j === 0 && postflopFilter > 0 && r.next() > 0.16;
+      const doPostFilter =
+        communityCards.length >= 3 && j === 0 && postflopFilter > 0 && r.next() > 0.16;
       if (doPostFilter) {
         const candCount = 1 + postflopFilter;
         let chosenC1 = -1;
@@ -408,7 +594,7 @@ export function estimateEquity(
         let bestCurScore = -1;
         const candPool: Array<[number, number]> = [];
         for (let c = 0; c < candCount && avail >= 2; c++) {
-          const tries = usePreflopFilter ? 6 : 1;
+          const tries = usePreflopFilter ? Math.min(12, pairTries) : 1;
           const [p1, p2, nextAvail] = drawWeightedPair(deck, avail, minPreflopStr, tries, r);
           avail = nextAvail;
           candPool.push([p1, p2]);
@@ -428,7 +614,7 @@ export function estimateEquity(
         }
         oppCards.push(chosenC1, chosenC2);
       } else if (usePreflopFilter) {
-        const [p1, p2, nextAvail] = drawWeightedPair(deck, avail, minPreflopStr, 7, r);
+        const [p1, p2, nextAvail] = drawWeightedPair(deck, avail, minPreflopStr, pairTries, r);
         avail = nextAvail;
         oppCards.push(p1, p2);
       } else {

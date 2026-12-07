@@ -42,8 +42,8 @@ export const ActionBar: React.FC<ActionBarProps> = ({
 
     if (table.street === "PREFLOP" && table.raises_this_street === 0) {
       return [
-        { label: "2.5x", value: clamp(table.big_blind * 2.5) },
-        { label: "3x", value: clamp(table.big_blind * 3) },
+        { label: "2.5×", value: clamp(table.big_blind * 2.5) },
+        { label: "3×", value: clamp(table.big_blind * 3) },
         { label: "Pot", value: potTarget },
         { label: "All-In", value: maxRaise }
       ];
@@ -51,20 +51,22 @@ export const ActionBar: React.FC<ActionBarProps> = ({
     if (table.street === "PREFLOP") {
       return [
         { label: "Min", value: minRaise },
-        { label: "3x", value: clamp(table.current_bet * 3) },
+        { label: "3×", value: clamp(table.current_bet * 3) },
         { label: "Pot", value: potTarget },
         { label: "All-In", value: maxRaise }
       ];
     }
 
-    const halfPot = clamp(table.current_bet + Math.max(table.big_blind, Math.floor(potAfterCall * 0.5)));
+    const halfPot = clamp(
+      table.current_bet + Math.max(table.big_blind, Math.floor(potAfterCall * 0.5))
+    );
     const twoThirdsPot = clamp(
       table.current_bet + Math.max(table.big_blind, Math.floor(potAfterCall * 0.67))
     );
     return [
       { label: "Min", value: minRaise },
-      { label: "1/2 Pot", value: halfPot },
-      { label: "2/3 Pot", value: twoThirdsPot },
+      { label: "½ Pot", value: halfPot },
+      { label: "⅔ Pot", value: twoThirdsPot },
       { label: "Pot", value: potTarget },
       { label: "All-In", value: maxRaise }
     ];
@@ -103,7 +105,11 @@ export const ActionBar: React.FC<ActionBarProps> = ({
   }, [legal, shortcutsDisabled, onAction, currentRaise]);
 
   if (!yourSeat) {
-    return <div className="action-bar action-bar-idle">Spectating table</div>;
+    return (
+      <footer className="action-bar action-bar-idle">
+        <span className="idle-copy">Spectating table</span>
+      </footer>
+    );
   }
 
   const canRebuy =
@@ -112,25 +118,27 @@ export const ActionBar: React.FC<ActionBarProps> = ({
 
   if (canRebuy) {
     return (
-      <div className="action-bar action-bar-idle">
+      <footer className="action-bar action-bar-idle">
         <button className="btn btn-primary" onClick={onRebuy} type="button">
           Rebuy to {table.starting_stack.toLocaleString()}
         </button>
-      </div>
+      </footer>
     );
   }
 
   if (!legal) {
     return (
-      <div className="action-bar action-bar-idle">
-        {yourSeat.sitting_out
-          ? "Sitting out — click Sit In to rejoin next hand"
-          : table.street === "WAITING"
-          ? "Waiting for host to start..."
-          : table.street === "SHOWDOWN"
-          ? "Showdown — next hand dealing shortly"
-          : "Waiting for other players..."}
-      </div>
+      <footer className="action-bar action-bar-idle">
+        <span className="idle-copy">
+          {yourSeat.sitting_out
+            ? "Sitting out — select Sit In to rejoin on the next deal"
+            : table.street === "WAITING"
+              ? "Add bots or share your room code, then press Deal"
+              : table.street === "SHOWDOWN"
+                ? "Showdown — next hand dealing shortly"
+                : "Waiting for action around the table"}
+        </span>
+      </footer>
     );
   }
 
@@ -138,92 +146,94 @@ export const ActionBar: React.FC<ActionBarProps> = ({
   const isCallAllIn = !legal.can_check && yourSeat.stack <= legal.call_amount;
 
   return (
-    <div className="action-bar">
-      {legal.can_raise && hasRaiseRange && (
-        <div className="raise-controls">
-          <div className="preset-row">
-            {presets.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                className={`btn-chip ${currentRaise === preset.value ? "btn-chip-active" : ""}`}
-                onClick={() => setRaiseTo(preset.value)}
-              >
-                {preset.label}
-              </button>
-            ))}
+    <footer className="action-bar">
+      <div className="action-dock-inner">
+        {legal.can_raise && hasRaiseRange && (
+          <div className="raise-controls">
+            <div className="preset-row">
+              {presets.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  className={`btn-chip mono ${currentRaise === preset.value ? "btn-chip-active" : ""}`}
+                  onClick={() => setRaiseTo(preset.value)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <div className="slider-row">
+              <input
+                type="range"
+                aria-label="Raise amount"
+                min={minRaise}
+                max={maxRaise}
+                step={1}
+                value={currentRaise}
+                onChange={(e) => setRaiseTo(Number(e.target.value))}
+              />
+              <span className="raise-readout mono">{currentRaise.toLocaleString()}</span>
+            </div>
           </div>
-          <div className="slider-row">
-            <input
-              type="range"
-              aria-label="Raise amount"
-              min={minRaise}
-              max={maxRaise}
-              step={1}
-              value={currentRaise}
-              onChange={(e) => setRaiseTo(Number(e.target.value))}
-            />
-            <span className="raise-readout">{currentRaise.toLocaleString()}</span>
-          </div>
+        )}
+
+        <div className="primary-actions">
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => onAction("fold")}
+            disabled={!legal.can_fold || legal.can_check}
+            title={legal.can_check ? "Check is free" : "Fold (F)"}
+          >
+            <span>Fold</span>
+            {!legal.can_check && <kbd className="kbd-hint mono">F</kbd>}
+          </button>
+
+          {legal.can_check ? (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => onAction("check")}
+              title="Check (C)"
+            >
+              <span>Check</span>
+              <kbd className="kbd-hint mono">C</kbd>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => onAction("call")}
+              title="Call (C)"
+            >
+              <span>
+                {isCallAllIn
+                  ? `Call All-In ${legal.call_amount.toLocaleString()}`
+                  : `Call ${legal.call_amount.toLocaleString()}`}
+              </span>
+              <kbd className="kbd-hint mono">C</kbd>
+            </button>
+          )}
+
+          {legal.can_raise && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onAction("raise", currentRaise)}
+              title="Bet / Raise (R)"
+            >
+              <span>
+                {currentRaise >= maxRaise
+                  ? `All-In ${currentRaise.toLocaleString()}`
+                  : table.current_bet === 0
+                    ? `Bet ${currentRaise.toLocaleString()}`
+                    : `Raise ${currentRaise.toLocaleString()}`}
+              </span>
+              <kbd className="kbd-hint mono">R</kbd>
+            </button>
+          )}
         </div>
-      )}
-
-      <div className="primary-actions">
-        <button
-          type="button"
-          className="btn btn-danger"
-          onClick={() => onAction("fold")}
-          disabled={!legal.can_fold || legal.can_check}
-          title={legal.can_check ? "Check is free" : "Fold (F)"}
-        >
-          <span>Fold</span>
-          {!legal.can_check && <kbd className="kbd-hint">F</kbd>}
-        </button>
-
-        {legal.can_check ? (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onAction("check")}
-            title="Check (C)"
-          >
-            <span>Check</span>
-            <kbd className="kbd-hint">C</kbd>
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onAction("call")}
-            title="Call (C)"
-          >
-            <span>
-              {isCallAllIn
-                ? `Call All-In ${legal.call_amount.toLocaleString()}`
-                : `Call ${legal.call_amount.toLocaleString()}`}
-            </span>
-            <kbd className="kbd-hint">C</kbd>
-          </button>
-        )}
-
-        {legal.can_raise && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onAction("raise", currentRaise)}
-            title="Bet / Raise (R)"
-          >
-            <span>
-              {currentRaise >= maxRaise
-                ? `All-In ${currentRaise.toLocaleString()}`
-                : table.current_bet === 0
-                ? `Bet ${currentRaise.toLocaleString()}`
-                : `Raise ${currentRaise.toLocaleString()}`}
-            </span>
-            <kbd className="kbd-hint">R</kbd>
-          </button>
-        )}
       </div>
-    </div>
+    </footer>
   );
 };
