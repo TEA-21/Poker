@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { cardRank, cardSuit } from "../engine/cards";
 import { LegalActions, PokerTable, Street } from "../engine/game";
 import { Rng } from "../engine/rng";
@@ -602,7 +603,7 @@ export function clearNeuralPolicyCache(): void {
   neuralCache.clear();
 }
 
-function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfolio | null {
+export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfolio | null {
   const existing = neuralCache.get(checkpointPath);
   if (existing) return existing;
   try {
@@ -656,6 +657,7 @@ export interface NeuralSubgameConfig {
   turnRunoutSamples?: number;
   flopIterations?: number;
   flopRunoutSamples?: number;
+  checkpointDir?: string;
 }
 
 export class NeuralBot implements BaseBot {
@@ -684,6 +686,7 @@ export class NeuralBot implements BaseBot {
   private readonly turnRunoutSamples: number;
   private readonly flopIterations: number;
   private readonly flopRunoutSamples: number;
+  private readonly checkpointDir?: string;
   private readonly solverRng: Rng;
   private lastHandNumber = -1;
   private activePolicy: TwinNeuralEnsemble;
@@ -724,6 +727,7 @@ export class NeuralBot implements BaseBot {
     this.turnRunoutSamples = subgameConfig?.turnRunoutSamples ?? 14;
     this.flopIterations = subgameConfig?.flopIterations ?? 10;
     this.flopRunoutSamples = subgameConfig?.flopRunoutSamples ?? 8;
+    this.checkpointDir = subgameConfig?.checkpointDir;
     if (source instanceof NeuralPolicyPortfolio) {
       this.portfolio = source;
     } else if (source instanceof TwinNeuralEnsemble) {
@@ -786,7 +790,9 @@ export class NeuralBot implements BaseBot {
       table.street === Street.PREFLOP &&
       table.raisesThisStreet <= 2
     ) {
-      const pfTbl = loadPreflopTableCached();
+      const pfTbl = loadPreflopTableCached(
+        this.checkpointDir ? path.join(this.checkpointDir, "preflop_mccfr.json") : undefined
+      );
       const pf = pfTbl ? pfTbl.lookupNeuralProbs(table, seatIdx) : null;
       if (pf) {
         const p6 = pf.probs6;
@@ -981,7 +987,8 @@ export class NeuralBot implements BaseBot {
           useRiverValueNet: true,
           useTurnValueNet: wantFlop,
           useSafeGadget: this.useSafeGadget,
-          multiContWeight: this.multiContWeight
+          multiContWeight: this.multiContWeight,
+          checkpointDir: this.checkpointDir
         });
         if (sol) {
           const bb = Math.max(1, table.bigBlind);

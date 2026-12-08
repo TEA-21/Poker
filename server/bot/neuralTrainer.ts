@@ -133,7 +133,7 @@ export function solveMinimaxPortfolio(
   return { weights, oppWeights, worstValue, gameValue };
 }
 
-class AggroLeagueBot implements BaseBot {
+export class AggroLeagueBot implements BaseBot {
   public readonly name = "AggroLeagueBot";
   private rng: Rng;
 
@@ -192,7 +192,7 @@ class AggroLeagueBot implements BaseBot {
   }
 }
 
-class RiverTrapBluffBot implements BaseBot {
+export class RiverTrapBluffBot implements BaseBot {
   public readonly name = "RiverTrapBluffBot";
   private rng: Rng;
 
@@ -281,7 +281,7 @@ class RiverTrapBluffBot implements BaseBot {
   }
 }
 
-class RedLineManiacBot implements BaseBot {
+export class RedLineManiacBot implements BaseBot {
   public readonly name = "RedLineManiacBot";
   private rng: Rng;
 
@@ -347,7 +347,7 @@ class RedLineManiacBot implements BaseBot {
   }
 }
 
-class StealthCheckRaiseBot implements BaseBot {
+export class StealthCheckRaiseBot implements BaseBot {
   public readonly name = "StealthCheckRaiseBot";
   private rng: Rng;
 
@@ -1582,7 +1582,7 @@ export class TwinNeuralFQITrainer {
     this.cfrCheckpoint = cfrCheckpoint;
   }
 
-  private buildOppBot(
+  public buildOppBot(
     kind: string,
     seed: number,
     rollouts: number,
@@ -1772,7 +1772,7 @@ export class TwinNeuralFQITrainer {
     return oracle!;
   }
 
-  private rolloutFromBranch(
+  public rolloutFromBranch(
     baseTable: PokerTable,
     heroSeatIdx: number,
     actionIdx: number,

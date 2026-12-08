@@ -1,3 +1,4 @@
+import path from "node:path";
 import { cardRank, cardSuit, evaluateHand } from "../engine/cards";
 import { LegalActions, PokerTable, Street } from "../engine/game";
 import { Rng } from "../engine/rng";
@@ -492,14 +493,23 @@ export function buildPublicBeliefRanges(
   seat0: number,
   seat1: number,
   tracker?: OpponentTracker,
-  useRangeModel = true
+  useRangeModel = true,
+  checkpointDir?: string
 ): {
   liveCombos: Int16Array;
   range0: Float64Array;
   range1: Float64Array;
 } {
-  const rangeModel = useRangeModel ? loadRangeModelCached() : null;
-  const preflopTable = useRangeModel ? loadPreflopTableCached() : null;
+  const rangeModel = useRangeModel
+    ? loadRangeModelCached(
+        checkpointDir ? path.join(checkpointDir, "range_model.json") : undefined
+      )
+    : null;
+  const preflopTable = useRangeModel
+    ? loadPreflopTableCached(
+        checkpointDir ? path.join(checkpointDir, "preflop_mccfr.json") : undefined
+      )
+    : null;
   const preflopLike169 = new Float64Array(NUM_CANONICAL_HANDS);
   const boardDead = new Uint8Array(52);
   for (const c of table.communityCards) boardDead[c] = 1;
@@ -1651,6 +1661,7 @@ export function solveHeadsUpSubgame(
     useSafeGadget?: boolean;
     multiContWeight?: number;
     forceJsFallback?: boolean;
+    checkpointDir?: string;
   }
 ): SubgameSolution | null {
   const street = table.street;
@@ -1680,7 +1691,8 @@ export function solveHeadsUpSubgame(
     heroSeatIdx,
     oppSeatIdx,
     tracker,
-    options?.useRangeModel ?? true
+    options?.useRangeModel ?? true,
+    options?.checkpointDir
   );
   const heroCombo = comboIndex(heroSeat.holeCards[0], heroSeat.holeCards[1]);
   let heroLiveIdx = -1;
@@ -1710,7 +1722,14 @@ export function solveHeadsUpSubgame(
     if (table.communityCards.length < 5) return null;
   } else if (street === Street.TURN) {
     if (table.communityCards.length < 4) return null;
-    activeValueNet = options?.useRiverValueNet !== false ? loadRiverValueNetCached() : null;
+    activeValueNet =
+      options?.useRiverValueNet !== false
+        ? loadRiverValueNetCached(
+            options?.checkpointDir
+              ? path.join(options.checkpointDir, "river_value_net.json")
+              : undefined
+          )
+        : null;
     if (!activeValueNet && options?.useRiverValueNet !== false) {
       return null;
     }
@@ -1739,7 +1758,14 @@ export function solveHeadsUpSubgame(
   } else {
     // Street.FLOP depth-limited subgame solving with TurnValueNet at the Turn leaf
     if (table.communityCards.length < 3) return null;
-    activeValueNet = options?.useTurnValueNet !== false ? loadTurnValueNetCached() : null;
+    activeValueNet =
+      options?.useTurnValueNet !== false
+        ? loadTurnValueNetCached(
+            options?.checkpointDir
+              ? path.join(options.checkpointDir, "turn_value_net.json")
+              : undefined
+          )
+        : null;
     if (!activeValueNet) return null;
     const dead = new Uint8Array(52);
     for (const c of table.communityCards) dead[c] = 1;
