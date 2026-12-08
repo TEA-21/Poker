@@ -344,24 +344,25 @@ export class ActionLikelihoodNet {
 }
 
 const DEFAULT_RANGE_MODEL_PATH = path.resolve(process.cwd(), "checkpoints/range_model.json");
-let cachedRangeModel: ActionLikelihoodNet | null | undefined;
+const rangeModelCache = new Map<string, ActionLikelihoodNet | null>();
 
 export function clearRangeModelCache(): void {
-  cachedRangeModel = undefined;
+  rangeModelCache.clear();
 }
 
 export function loadRangeModelCached(
   checkpointPath = DEFAULT_RANGE_MODEL_PATH
 ): ActionLikelihoodNet | null {
-  if (cachedRangeModel !== undefined && checkpointPath === DEFAULT_RANGE_MODEL_PATH) {
-    return cachedRangeModel;
+  const resolvedPath = path.resolve(checkpointPath);
+  if (rangeModelCache.has(resolvedPath)) {
+    return rangeModelCache.get(resolvedPath) ?? null;
   }
   try {
-    if (!fs.existsSync(checkpointPath)) {
-      if (checkpointPath === DEFAULT_RANGE_MODEL_PATH) cachedRangeModel = null;
+    if (!fs.existsSync(resolvedPath)) {
+      rangeModelCache.set(resolvedPath, null);
       return null;
     }
-    const raw = fs.readFileSync(checkpointPath, "utf-8");
+    const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as RangeModelWeights;
     if (
       parsed.version === 1 &&
@@ -369,7 +370,7 @@ export function loadRangeModelCached(
       parsed.outDim === RANGE_MODEL_OUT_DIM
     ) {
       const net = ActionLikelihoodNet.fromWeights(parsed);
-      if (checkpointPath === DEFAULT_RANGE_MODEL_PATH) cachedRangeModel = net;
+      rangeModelCache.set(resolvedPath, net);
       return net;
     }
     return null;

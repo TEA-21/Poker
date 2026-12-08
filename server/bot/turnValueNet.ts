@@ -15,28 +15,29 @@ const DEFAULT_TURN_VALUE_PATH = path.resolve(
   process.cwd(),
   "checkpoints/turn_value_net.json"
 );
-let cachedTurnValueNet: TurnValueNet | null | undefined;
+const turnValueNetCache = new Map<string, TurnValueNet | null>();
 
 export function clearTurnValueNetCache(): void {
-  cachedTurnValueNet = undefined;
+  turnValueNetCache.clear();
 }
 
 export function loadTurnValueNetCached(
   checkpointPath = DEFAULT_TURN_VALUE_PATH
 ): TurnValueNet | null {
-  if (cachedTurnValueNet !== undefined && checkpointPath === DEFAULT_TURN_VALUE_PATH) {
-    return cachedTurnValueNet;
+  const resolvedPath = path.resolve(checkpointPath);
+  if (turnValueNetCache.has(resolvedPath)) {
+    return turnValueNetCache.get(resolvedPath) ?? null;
   }
   try {
-    if (!fs.existsSync(checkpointPath)) {
-      if (checkpointPath === DEFAULT_TURN_VALUE_PATH) cachedTurnValueNet = null;
+    if (!fs.existsSync(resolvedPath)) {
+      turnValueNetCache.set(resolvedPath, null);
       return null;
     }
-    const raw = fs.readFileSync(checkpointPath, "utf-8");
+    const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as TurnValueNetWeights;
     if (parsed.version === 1 && parsed.inDim === TURN_VAL_IN_DIM) {
       const net = TurnValueNet.fromWeights(parsed) as TurnValueNet;
-      if (checkpointPath === DEFAULT_TURN_VALUE_PATH) cachedTurnValueNet = net;
+      turnValueNetCache.set(resolvedPath, net);
       return net;
     }
     return null;

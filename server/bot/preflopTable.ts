@@ -1097,26 +1097,27 @@ export class PreflopTable {
 }
 
 const DEFAULT_PREFLOP_PATH = path.resolve(process.cwd(), "checkpoints/preflop_mccfr.json");
-let cachedPreflopTable: PreflopTable | null | undefined;
+const preflopTableCache = new Map<string, PreflopTable | null>();
 
 export function clearPreflopTableCache(): void {
-  cachedPreflopTable = undefined;
+  preflopTableCache.clear();
 }
 
 export function loadPreflopTableCached(checkpointPath = DEFAULT_PREFLOP_PATH): PreflopTable | null {
-  if (cachedPreflopTable !== undefined && checkpointPath === DEFAULT_PREFLOP_PATH) {
-    return cachedPreflopTable;
+  const resolvedPath = path.resolve(checkpointPath);
+  if (preflopTableCache.has(resolvedPath)) {
+    return preflopTableCache.get(resolvedPath) ?? null;
   }
   try {
-    if (!fs.existsSync(checkpointPath)) {
-      if (checkpointPath === DEFAULT_PREFLOP_PATH) cachedPreflopTable = null;
+    if (!fs.existsSync(resolvedPath)) {
+      preflopTableCache.set(resolvedPath, null);
       return null;
     }
-    const raw = fs.readFileSync(checkpointPath, "utf-8");
+    const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as PreflopTableData;
     if (parsed.version === 1 && parsed.spots && typeof parsed.spots === "object") {
       const tbl = new PreflopTable(parsed);
-      if (checkpointPath === DEFAULT_PREFLOP_PATH) cachedPreflopTable = tbl;
+      preflopTableCache.set(resolvedPath, tbl);
       return tbl;
     }
     return null;

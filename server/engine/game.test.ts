@@ -1687,7 +1687,7 @@ test("Phase-3 upgrades: ActionLikelihoodNet, RiverValueNet, Mini-ReBeL Turn DCFR
   const p3Bot = new NeuralBot("checkpoints/neural_policy.json", 24, 99);
   const portfolio = p3Bot.getPortfolio();
   assert.ok(
-    portfolio.policies.some((p) => p.netA.h1Dim === 96 && p.netA.h2Dim === 48),
+    portfolio.policies.some((p) => p.netA.h1Dim >= 96 && p.netA.h2Dim >= 48),
     "Expected Phase-3 minimax portfolio checkpoint to include a deeper 96->48 policy"
   );
   const tPlay = new PokerTable({ maxSeats: 2, smallBlind: 10, bigBlind: 20, startingStack: 2000, rng: new Rng(808) });

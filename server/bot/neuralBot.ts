@@ -604,13 +604,14 @@ export function clearNeuralPolicyCache(): void {
 }
 
 export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfolio | null {
-  const existing = neuralCache.get(checkpointPath);
+  const resolvedPath = path.resolve(checkpointPath);
+  const existing = neuralCache.get(resolvedPath);
   if (existing) return existing;
   try {
-    if (!fs.existsSync(checkpointPath)) {
+    if (!fs.existsSync(resolvedPath)) {
       return null;
     }
-    const raw = fs.readFileSync(checkpointPath, "utf-8");
+    const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as TwinNeuralWeights | NeuralPortfolioWeights;
     if (parsed.version === 4 && "policies" in parsed && Array.isArray(parsed.policies)) {
       if (
@@ -621,7 +622,7 @@ export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfol
         return null;
       }
       const portfolio = NeuralPolicyPortfolio.fromWeights(parsed);
-      neuralCache.set(checkpointPath, portfolio);
+      neuralCache.set(resolvedPath, portfolio);
       return portfolio;
     }
     if (
@@ -631,7 +632,7 @@ export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfol
       parsed.actDim === NEURAL_ACTION_COUNT
     ) {
       const portfolio = new NeuralPolicyPortfolio([TwinNeuralEnsemble.fromWeights(parsed)], [1]);
-      neuralCache.set(checkpointPath, portfolio);
+      neuralCache.set(resolvedPath, portfolio);
       return portfolio;
     }
     return null;
@@ -663,6 +664,7 @@ export interface NeuralSubgameConfig {
 export class NeuralBot implements BaseBot {
   public readonly name = "NeuralBot";
   private readonly portfolio: NeuralPolicyPortfolio;
+  private readonly huPortfolio: NeuralPolicyPortfolio | null;
   private readonly rollouts: number;
   private readonly rng: Rng;
   private readonly temperature: number;
@@ -689,6 +691,7 @@ export class NeuralBot implements BaseBot {
   private readonly checkpointDir?: string;
   private readonly solverRng: Rng;
   private lastHandNumber = -1;
+  private lastWasHu: boolean | null = null;
   private activePolicy: TwinNeuralEnsemble;
 
   constructor(
@@ -730,8 +733,10 @@ export class NeuralBot implements BaseBot {
     this.checkpointDir = subgameConfig?.checkpointDir;
     if (source instanceof NeuralPolicyPortfolio) {
       this.portfolio = source;
+      this.huPortfolio = null;
     } else if (source instanceof TwinNeuralEnsemble) {
       this.portfolio = new NeuralPolicyPortfolio([source], [1]);
+      this.huPortfolio = null;
     } else {
       const loaded = source ? loadPortfolioCached(source) : null;
       this.portfolio =
@@ -745,6 +750,12 @@ export class NeuralBot implements BaseBot {
           ],
           [1]
         );
+      const huPath = this.checkpointDir
+        ? path.join(this.checkpointDir, "neural_policy_hu.json")
+        : source
+          ? path.join(path.dirname(source), "neural_policy_hu.json")
+          : null;
+      this.huPortfolio = huPath ? loadPortfolioCached(huPath) : null;
     }
     this.activePolicy = this.portfolio.getPrimary();
   }
@@ -757,13 +768,28 @@ export class NeuralBot implements BaseBot {
     return this.portfolio;
   }
 
-  private getPolicyForHand(table: PokerTable): TwinNeuralEnsemble {
-    if (this.portfolio.policies.length === 1) {
-      return this.portfolio.policies[0];
+  private isHeadsUpTable(table: PokerTable): boolean {
+    let dealt = 0;
+    let seated = 0;
+    for (const s of table.seats) {
+      if (s !== null) {
+        seated += 1;
+        if (s.inHand) dealt += 1;
+      }
     }
-    if (table.handNumber !== this.lastHandNumber) {
+    return (dealt > 0 ? dealt : seated) === 2;
+  }
+
+  private getPolicyForHand(table: PokerTable): TwinNeuralEnsemble {
+    const isHu = this.isHeadsUpTable(table);
+    const targetPortfolio = isHu && this.huPortfolio ? this.huPortfolio : this.portfolio;
+    if (targetPortfolio.policies.length === 1) {
+      return targetPortfolio.policies[0];
+    }
+    if (table.handNumber !== this.lastHandNumber || isHu !== this.lastWasHu) {
       this.lastHandNumber = table.handNumber;
-      this.activePolicy = this.portfolio.samplePolicy(this.rng);
+      this.lastWasHu = isHu;
+      this.activePolicy = targetPortfolio.samplePolicy(this.rng);
     }
     return this.activePolicy;
   }
@@ -849,7 +875,7 @@ export class NeuralBot implements BaseBot {
           const isoPressure =
             bbProf.isoLimpConfidence * Math.max(0, effIsoRate - 0.25);
           const capFactor = Math.max(0.45, Math.min(1.0, (0.7 - heroStr) / 0.22));
-          qValues[1] -= 0.85 * isoPressure * capFactor;
+          qValues[1] -= 1.45 * isoPressure * capFactor;
         }
       }
     }
@@ -1170,6 +1196,9 @@ export class NeuralBot implements BaseBot {
                   ? 0.52
                   : 0.45;
         qValues[1] = (1 - blend) * qValues[1] + blend * callEvNorm;
+        if (facingPreflop4BetPlus && callEvNorm < -0.04) {
+          qValues[1] = Math.min(qValues[1], callEvNorm);
+        }
 
         if (facingPreflop4BetPlus) {
           const r = rangeCtx.rangeTopFrac;

@@ -29,7 +29,58 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
+import sys
+from torch.utils.data import DataLoader as _OrigDataLoader, TensorDataset
+
+sys.stdout.reconfigure(line_buffering=True)
+
+
+class DataLoader:
+    def __init__(self, dataset, batch_size=4096, shuffle=True, drop_last=False, **kwargs):
+        if not isinstance(dataset, TensorDataset):
+            self._fallback = _OrigDataLoader(
+                dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last, **kwargs
+            )
+            return
+        self._fallback = None
+        tensors = dataset.tensors
+        total_bytes = sum(t.numel() * t.element_size() for t in tensors)
+        use_gpu = False
+        if torch.cuda.is_available():
+            free_bytes, _ = torch.cuda.mem_get_info()
+            use_gpu = total_bytes < int(free_bytes * 0.65)
+        if use_gpu:
+            dev = torch.device("cuda")
+            self.tensors = tuple(t.to(dev, non_blocking=True) for t in tensors)
+            self.idx_device = dev
+        else:
+            self.tensors = tuple(tensors)
+            self.idx_device = torch.device("cpu")
+        self.n = self.tensors[0].shape[0]
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+
+    def __len__(self):
+        if self._fallback is not None:
+            return len(self._fallback)
+        if self.drop_last:
+            return self.n // self.batch_size
+        return (self.n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        if self._fallback is not None:
+            yield from self._fallback
+            return
+        limit = (self.n // self.batch_size) * self.batch_size if self.drop_last else self.n
+        if self.shuffle:
+            perm = torch.randperm(self.n, device=self.idx_device)
+            for start in range(0, limit, self.batch_size):
+                idx = perm[start : start + self.batch_size]
+                yield tuple(t[idx] for t in self.tensors)
+        else:
+            for start in range(0, limit, self.batch_size):
+                yield tuple(t[start : start + self.batch_size] for t in self.tensors)
 
 
 PRESETS: dict[str, dict[str, Any]] = {
