@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { RoomStateMessage } from "../types";
 import { playTableSound } from "../utils/sound";
 import { ActionBar } from "./ActionBar";
+import { HandRankingsPanel } from "./HandRankingsPanel";
 import { PlayingCard } from "./PlayingCard";
 import { SeatNode } from "./SeatNode";
 
@@ -68,6 +69,7 @@ export const TableScreen: React.FC<TableScreenProps> = ({
   const [remaining, setRemaining] = useState(roomState.turn_remaining_seconds);
   const [logOpen, setLogOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [handsOpen, setHandsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sfxEnabled, setSfxEnabled] = useState<boolean>(() => {
     try {
@@ -326,11 +328,24 @@ export const TableScreen: React.FC<TableScreenProps> = ({
             )}
             <button
               type="button"
+              className={`btn btn-sm ${handsOpen ? "btn-quiet-active" : "btn-quiet"}`}
+              aria-expanded={handsOpen}
+              onClick={() => {
+                setHandsOpen((v) => !v);
+                setStatsOpen(false);
+                setLogOpen(false);
+              }}
+            >
+              Hands
+            </button>
+            <button
+              type="button"
               className={`btn btn-sm ${statsOpen ? "btn-quiet-active" : "btn-quiet"}`}
               aria-expanded={statsOpen}
               onClick={() => {
                 setStatsOpen((v) => !v);
                 setLogOpen(false);
+                setHandsOpen(false);
               }}
             >
               Stats
@@ -342,6 +357,7 @@ export const TableScreen: React.FC<TableScreenProps> = ({
               onClick={() => {
                 setLogOpen((v) => !v);
                 setStatsOpen(false);
+                setHandsOpen(false);
               }}
             >
               Log
@@ -443,13 +459,24 @@ export const TableScreen: React.FC<TableScreenProps> = ({
           </div>
         </div>
 
-        {(logOpen || statsOpen) && (
+        {(logOpen || statsOpen || handsOpen) && (
           <div
             className="drawer-backdrop"
             onClick={() => {
               setLogOpen(false);
               setStatsOpen(false);
+              setHandsOpen(false);
             }}
+          />
+        )}
+
+        {handsOpen && (
+          <HandRankingsPanel
+            holeCards={yourSeat?.hole_cards}
+            communityCards={table.community_cards}
+            viewerHandName={table.viewer_hand_name}
+            folded={Boolean(yourSeat?.folded)}
+            onClose={() => setHandsOpen(false)}
           />
         )}
 

@@ -1443,6 +1443,234 @@ select:focus-visible {
   font-weight: 600;
 }
 
+.hands-drawer {
+  top: 8px;
+  right: 12px;
+  width: 368px;
+  max-height: calc(100% - 16px);
+}
+
+.hands-status-banner {
+  padding: 8px 12px;
+  background: #0f1419;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hands-status-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hands-status-kicker {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.hands-status-rank {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-gold);
+}
+
+.hands-status-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hands-status-main strong {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hands-status-tier {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-emerald);
+  white-space: nowrap;
+}
+
+.hands-status-sub,
+.hands-status-empty {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.hands-chart-body {
+  overflow-y: auto;
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hands-ladder-edge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.hands-ladder-bottom {
+  padding-top: 2px;
+}
+
+.hands-ranking-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hand-rank-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(242, 239, 233, 0.06);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.hand-rank-row-current {
+  background: rgba(214, 159, 52, 0.13);
+  border-color: rgba(214, 159, 52, 0.65);
+  box-shadow: inset 0 0 0 1px rgba(214, 159, 52, 0.18);
+}
+
+.hand-rank-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hand-rank-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hand-rank-num {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: #232a32;
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.hand-rank-row-current .hand-rank-num {
+  background: var(--accent-gold);
+  color: #14100b;
+}
+
+.hand-rank-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hand-rank-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding-left: 25px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hand-rank-row-current .hand-rank-desc {
+  color: var(--accent-gold);
+  font-weight: 600;
+}
+
+.hand-rank-cards {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.mini-rank-card {
+  width: 24px;
+  height: 31px;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  user-select: none;
+  gap: 1px;
+}
+
+.mini-rank-card-active {
+  background: linear-gradient(165deg, #fbf8f0 0%, var(--card-ivory) 70%, #ebe3d1 100%);
+  border: 1px solid #d5ccb8;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.38);
+}
+
+.mini-rank-card-dim {
+  background: rgba(164, 178, 192, 0.2);
+  border: 1px solid rgba(242, 239, 233, 0.14);
+  opacity: 0.56;
+}
+
+.mini-card-red {
+  color: #c22e27;
+}
+
+.mini-card-ink {
+  color: #15181c;
+}
+
+.mini-rank-card-dim.mini-card-red {
+  color: #e28d87;
+}
+
+.mini-rank-card-dim.mini-card-ink {
+  color: #d4dae0;
+}
+
+.mini-card-rank {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: -0.05em;
+}
+
+.mini-card-suit {
+  font-size: 11px;
+}
+
 .settings-backdrop {
   position: fixed;
   inset: 0;
@@ -1556,7 +1784,8 @@ select:focus-visible {
   }
 
   .log-drawer,
-  .stats-drawer {
+  .stats-drawer,
+  .hands-drawer {
     position: fixed;
     top: auto;
     left: 10px;
@@ -1565,6 +1794,20 @@ select:focus-visible {
     width: auto;
     max-height: 46dvh;
     z-index: 20;
+  }
+
+  .hands-drawer {
+    max-height: 62dvh;
+  }
+
+  .mini-rank-card {
+    width: 22px;
+    height: 31px;
+  }
+
+  .mini-card-rank,
+  .mini-card-suit {
+    font-size: 10px;
   }
 
   .felt-stage {

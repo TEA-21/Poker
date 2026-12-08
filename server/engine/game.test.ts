@@ -23,7 +23,19 @@ import {
 } from "../bot/neuralBot";
 import { solveMinimaxPortfolio } from "../bot/neuralTrainer";
 import { OpponentTracker } from "../bot/opponentModel";
+import {
+  fillRangeFeatures,
+  loadRangeModelCached,
+  RANGE_MODEL_IN_DIM,
+  RANGE_MODEL_OUT_DIM
+} from "../bot/rangeModel";
+import { extractRiverBoardTexture, loadRiverValueNetCached } from "../bot/riverValueNet";
+import { loadTurnValueNetCached } from "../bot/turnValueNet";
+import { loadNativeDcfrAddon } from "../bot/nativeKernel";
+import { canonicalHandIndex, loadPreflopTableCached } from "../bot/preflopTable";
+import { buildPublicBeliefRanges, solveHeadsUpSubgame } from "../bot/subgameSolver";
 import { DCFRTrainer } from "../bot/trainer";
+import { evaluateCurrentPlayerHand, POKER_HAND_RANKINGS } from "../../src/utils/handRankings";
 
 function parseCards(codes: string[]): number[] {
   return codes.map(cardFromStr);
@@ -1400,7 +1412,468 @@ test("river big-bet tracking avoids flop/turn dilution and postflop raise/turn-b
   );
 });
 
+test("1,326-combo PBS range tracker and River DCFR subgame solver enforce exact blocker EV and integrate into NeuralBot", () => {
+  const buildRiverFacingPot = (heroCards: string[]): PokerTable => {
+    const t = new PokerTable({
+      maxSeats: 2,
+      smallBlind: 10,
+      bigBlind: 20,
+      startingStack: 2000,
+      rng: new Rng(501)
+    });
+    t.seatPlayer("hero", "Hero");
+    t.seatPlayer("villain", "Villain");
+    t.startHand();
+    t.street = Street.RIVER;
+    t.communityCards = parseCards(["Ks", "9s", "5s", "2h", "3c"]);
+    t.seats[0]!.holeCards = parseCards(heroCards);
+    t.seats[1]!.holeCards = parseCards(["Kc", "Jc"]);
+    t.pot = 480;
+    t.currentBet = 240;
+    t.minRaise = 240;
+    t.raisesThisStreet = 1;
+    t.seats[0]!.stack = 1880;
+    t.seats[1]!.stack = 1640;
+    t.seats[0]!.betThisStreet = 0;
+    t.seats[1]!.betThisStreet = 240;
+    t.actionSeat = 0;
+    t.actionHistory = [
+      [Street.PREFLOP, 0, "raise", 50],
+      [Street.PREFLOP, 1, "call", 50],
+      [Street.FLOP, 1, "check", 0],
+      [Street.FLOP, 0, "raise", 70],
+      [Street.FLOP, 1, "call", 70],
+      [Street.TURN, 1, "check", 0],
+      [Street.TURN, 0, "check", 0],
+      [Street.RIVER, 1, "raise", 240]
+    ];
+    return t;
+  };
 
+  const tNut = buildRiverFacingPot(["As", "Qs"]);
+  const pbs = buildPublicBeliefRanges(tNut, 0, 1);
+  assert.equal(pbs.liveCombos.length, 1081);
+  let sum0 = 0;
+  let sum1 = 0;
+  for (let i = 0; i < pbs.liveCombos.length; i++) {
+    assert.ok(pbs.range0[i] > 0 && Number.isFinite(pbs.range0[i]));
+    assert.ok(pbs.range1[i] > 0 && Number.isFinite(pbs.range1[i]));
+    sum0 += pbs.range0[i];
+    sum1 += pbs.range1[i];
+  }
+  assert.ok(Math.abs(sum0 - 1) < 1e-6);
+  assert.ok(Math.abs(sum1 - 1) < 1e-6);
 
+  const solNut = solveHeadsUpSubgame(tNut, 0, undefined, new Rng(11), { riverIterations: 28 });
+  assert.ok(solNut !== null);
+  const nutCall = solNut.actions.find((a) => a.kind === "call")!;
+  const nutRaise = solNut.actions.find((a) => a.kind === "raise")!;
+  assert.ok(nutCall.evBb > 15, `Expected nut flush call EV > 15 BB, got ${nutCall.evBb.toFixed(2)}`);
+  assert.ok(
+    nutRaise.evBb > nutCall.evBb,
+    `Expected nut flush raise EV (${nutRaise.evBb.toFixed(2)}) > call EV (${nutCall.evBb.toFixed(2)})`
+  );
 
+  const solBlocker = solveHeadsUpSubgame(
+    buildRiverFacingPot(["As", "8d"]),
+    0,
+    undefined,
+    new Rng(11),
+    { riverIterations: 28 }
+  )!;
+  const solNoBlocker = solveHeadsUpSubgame(
+    buildRiverFacingPot(["7d", "4d"]),
+    0,
+    undefined,
+    new Rng(11),
+    { riverIterations: 28 }
+  )!;
+  const blkRaise = solBlocker.actions.find((a) => a.kind === "raise")!;
+  const noBlkRaise = solNoBlocker.actions.find((a) => a.kind === "raise")!;
+  const noBlkFold = solNoBlocker.actions.find((a) => a.kind === "fold")!;
+  assert.ok(
+    blkRaise.evBb > noBlkRaise.evBb,
+    `Expected nut-flush blocker (As8d) raise EV (${blkRaise.evBb.toFixed(2)}) > non-blocker (7d4d) (${noBlkRaise.evBb.toFixed(2)})`
+  );
+  assert.ok(
+    noBlkFold.prob > 0.75,
+    `Expected non-blocker air (7d4d) to fold >75% vs pot river bet, got ${(noBlkFold.prob * 100).toFixed(1)}%`
+  );
+
+  const nnPhase2 = new NeuralBot("checkpoints/neural_policy.json", 24, 123, 0.0, 0.48, 6);
+  const nutSel = nnPhase2.selectActionIndex(tNut, 0, undefined, 0.0);
+  const airSel = nnPhase2.selectActionIndex(buildRiverFacingPot(["7d", "4d"]), 0, undefined, 0.0);
+  assert.ok(
+    nutSel.actionIdx >= 2,
+    `Expected Phase-2 NeuralBot to value-raise nut flush vs pot river bet, got actionIdx=${nutSel.actionIdx}`
+  );
+  assert.equal(
+    airSel.actionIdx,
+    0,
+    `Expected Phase-2 NeuralBot to fold non-blocker air vs pot river bet, got actionIdx=${airSel.actionIdx}`
+  );
+});
+
+test("Phase-3 upgrades: ActionLikelihoodNet, RiverValueNet, Mini-ReBeL Turn DCFR, RNR bias, and deeper 96->48 portfolio", () => {
+  const rangeNet = loadRangeModelCached();
+  assert.ok(rangeNet !== null, "Expected checkpoints/range_model.json to load");
+  const rf = new Float64Array(RANGE_MODEL_IN_DIM);
+  fillRangeFeatures(rf, Street.TURN, 0.85, 0, 1, 0, 1, 0.7, 1, 12, null);
+  const probs = new Float64Array(RANGE_MODEL_OUT_DIM);
+  rangeNet.predictProbsInto(rf, probs);
+  assert.equal(probs.length, 5);
+  let pSum = 0;
+  for (let i = 0; i < 5; i++) {
+    assert.ok(probs[i] >= 0 && probs[i] <= 1 && Number.isFinite(probs[i]));
+    pSum += probs[i];
+  }
+  assert.ok(Math.abs(pSum - 1) < 1e-6, `Expected normalized action probs, got sum=${pSum}`);
+
+  const riverNet = loadRiverValueNetCached();
+  assert.ok(riverNet !== null, "Expected checkpoints/river_value_net.json to load");
+  const tex = extractRiverBoardTexture(parseCards(["Ks", "9s", "5h", "2d", "3c"]));
+  riverNet.prepareContext(0.6, 1, 0.05, 0.05, 0.18, 0.13, tex);
+  const dNut = riverNet.predictDeltaFast(0.95, 0.95, 0.01, 0.95, 0.1);
+  const dAir = riverNet.predictDeltaFast(0.1, 0.1, 0.01, 0.1, 0.05);
+  assert.ok(Number.isFinite(dNut) && Number.isFinite(dAir));
+  assert.ok(
+    dNut > dAir,
+    `Expected RiverValueNet betting leverage delta for nuts (${dNut.toFixed(3)}) > air (${dAir.toFixed(3)})`
+  );
+
+  const mkTurnFacing = (heroCards: string[]): PokerTable => {
+    const t = new PokerTable({
+      maxSeats: 2,
+      smallBlind: 10,
+      bigBlind: 20,
+      startingStack: 2000,
+      rng: new Rng(611)
+    });
+    t.seatPlayer("hero", "Hero");
+    t.seatPlayer("villain", "Villain");
+    t.startHand();
+    t.street = Street.TURN;
+    t.communityCards = parseCards(["Ks", "9s", "5h", "2d"]);
+    t.seats[0]!.holeCards = parseCards(heroCards);
+    t.seats[1]!.holeCards = parseCards(["Kc", "Jc"]);
+    t.pot = 420;
+    t.currentBet = 180;
+    t.minRaise = 180;
+    t.raisesThisStreet = 1;
+    t.seats[0]!.stack = 1880;
+    t.seats[1]!.stack = 1700;
+    t.seats[0]!.betThisStreet = 0;
+    t.seats[1]!.betThisStreet = 180;
+    t.actionSeat = 0;
+    t.actionHistory = [
+      [Street.PREFLOP, 0, "raise", 50],
+      [Street.PREFLOP, 1, "call", 50],
+      [Street.FLOP, 1, "check", 0],
+      [Street.FLOP, 0, "raise", 70],
+      [Street.FLOP, 1, "call", 70],
+      [Street.TURN, 1, "raise", 180]
+    ];
+    return t;
+  };
+
+  const solSet = solveHeadsUpSubgame(mkTurnFacing(["Kh", "Kd"]), 0, undefined, new Rng(42), {
+    enableTurn: true,
+    turnIterations: 10,
+    turnRunoutSamples: 4,
+    useRangeModel: true,
+    useRiverValueNet: true,
+    enableRnr: true
+  });
+  const solTp = solveHeadsUpSubgame(mkTurnFacing(["Kc", "Qh"]), 0, undefined, new Rng(42), {
+    enableTurn: true,
+    turnIterations: 10,
+    turnRunoutSamples: 4,
+    useRangeModel: true,
+    useRiverValueNet: true,
+    enableRnr: true
+  });
+  const solAir = solveHeadsUpSubgame(mkTurnFacing(["7d", "4c"]), 0, undefined, new Rng(42), {
+    enableTurn: true,
+    turnIterations: 10,
+    turnRunoutSamples: 4,
+    useRangeModel: true,
+    useRiverValueNet: true,
+    enableRnr: true
+  });
+  assert.ok(solSet && solTp && solAir);
+  const setRaise = solSet.actions.find((a) => a.kind === "raise")!;
+  const tpCall = solTp.actions.find((a) => a.kind === "call")!;
+  const airFold = solAir.actions.find((a) => a.kind === "fold")!;
+  assert.ok(setRaise.evBb > 10, `Expected top set Turn raise EV > 10 BB, got ${setRaise.evBb.toFixed(2)}`);
+  assert.ok(tpCall.prob > 0.5, `Expected top pair Turn call prob > 50%, got ${(tpCall.prob * 100).toFixed(1)}%`);
+  assert.ok(airFold.prob > 0.7, `Expected drawless air Turn fold prob > 70%, got ${(airFold.prob * 100).toFixed(1)}%`);
+
+  const mkRiverLead = (): PokerTable => {
+    const t = new PokerTable({
+      maxSeats: 2,
+      smallBlind: 10,
+      bigBlind: 20,
+      startingStack: 2000,
+      rng: new Rng(701)
+    });
+    t.seatPlayer("hero", "Hero");
+    t.seatPlayer("villain", "Villain");
+    t.startHand();
+    t.street = Street.RIVER;
+    t.communityCards = parseCards(["Ks", "9h", "5d", "2c", "3s"]);
+    t.seats[0]!.holeCards = parseCards(["7c", "6c"]);
+    t.seats[1]!.holeCards = parseCards(["Qh", "Jd"]);
+    t.pot = 240;
+    t.currentBet = 0;
+    t.minRaise = 20;
+    t.raisesThisStreet = 0;
+    t.seats[0]!.stack = 1880;
+    t.seats[1]!.stack = 1880;
+    t.seats[0]!.betThisStreet = 0;
+    t.seats[1]!.betThisStreet = 0;
+    t.actionSeat = 0;
+    t.actionHistory = [
+      [Street.PREFLOP, 0, "raise", 50],
+      [Street.PREFLOP, 1, "call", 50],
+      [Street.FLOP, 1, "check", 0],
+      [Street.FLOP, 0, "raise", 70],
+      [Street.FLOP, 1, "call", 70],
+      [Street.TURN, 1, "check", 0],
+      [Street.TURN, 0, "check", 0],
+      [Street.RIVER, 1, "check", 0]
+    ];
+    return t;
+  };
+
+  const nitTracker = new OpponentTracker();
+  const stickyTracker = new OpponentTracker();
+  const tTrack = mkRiverLead();
+  for (let i = 0; i < 30; i++) {
+    tTrack.handNumber = i + 1;
+    nitTracker.onHandStart(tTrack);
+    stickyTracker.onHandStart(tTrack);
+    nitTracker.recordAction("villain", Street.RIVER, "fold", {
+      raisesBefore: 2,
+      currentBetBefore: 120,
+      isStealSeat: false,
+      isPfa: false,
+      betAmount: 0
+    });
+    stickyTracker.recordAction("villain", Street.RIVER, "call", {
+      raisesBefore: 2,
+      currentBetBefore: 120,
+      isStealSeat: false,
+      isPfa: false,
+      betAmount: 120
+    });
+  }
+  const solNit = solveHeadsUpSubgame(mkRiverLead(), 0, nitTracker, new Rng(5), {
+    riverIterations: 24,
+    enableRnr: true,
+    useRangeModel: true
+  })!;
+  const solSticky = solveHeadsUpSubgame(mkRiverLead(), 0, stickyTracker, new Rng(5), {
+    riverIterations: 24,
+    enableRnr: true,
+    useRangeModel: true
+  })!;
+  const nitBetEv = Math.max(...solNit.actions.filter((a) => a.kind === "raise").map((a) => a.evBb));
+  const stickyBetEv = Math.max(...solSticky.actions.filter((a) => a.kind === "raise").map((a) => a.evBb));
+  assert.ok(
+    nitBetEv > stickyBetEv,
+    `Expected RNR River bluff EV vs over-folder (${nitBetEv.toFixed(2)}) > vs calling station (${stickyBetEv.toFixed(2)})`
+  );
+
+  const p3Bot = new NeuralBot("checkpoints/neural_policy.json", 24, 99);
+  const portfolio = p3Bot.getPortfolio();
+  assert.ok(
+    portfolio.policies.some((p) => p.netA.h1Dim === 96 && p.netA.h2Dim === 48),
+    "Expected Phase-3 minimax portfolio checkpoint to include a deeper 96->48 policy"
+  );
+  const tPlay = new PokerTable({ maxSeats: 2, smallBlind: 10, bigBlind: 20, startingStack: 2000, rng: new Rng(808) });
+  tPlay.seatPlayer("p0", "P0", { preferredSeat: 0 });
+  tPlay.seatPlayer("p1", "P1", { preferredSeat: 1 });
+  const tagOpp = new TAGBot(16, 101);
+  const trPlay = new OpponentTracker();
+  for (let h = 0; h < 20; h++) {
+    for (const s of tPlay.seats) if (s) s.stack = 2000;
+    tPlay.startHand();
+    trPlay.onHandStart(tPlay);
+    while (tPlay.street !== Street.SHOWDOWN && tPlay.street !== Street.WAITING && tPlay.actionSeat >= 0) {
+      const a = tPlay.actionSeat;
+      const seat = tPlay.seats[a]!;
+      const ctx = trPlay.captureContext(tPlay, a);
+      const [act, amt] = a === 0 ? p3Bot.act(tPlay, a, trPlay) : tagOpp.act(tPlay, a, trPlay);
+      trPlay.recordAction(seat.playerId, tPlay.street, act, { ...ctx, betAmount: amt });
+      tPlay.applyAction(a, act, amt);
+    }
+    assert.equal(tPlay.seats[0]!.stack + tPlay.seats[1]!.stack, 4000);
+  }
+});
+
+test("Phase-4 Native C++ kernel matches TS evaluator bit-exactly and solves River/Turn/Flop with Safe Gadget", () => {
+  const addon = loadNativeDcfrAddon();
+  assert.ok(addon, "Expected compiled native C++ DCFR N-API addon");
+  const rng = new Rng(202607);
+  const deck = Array.from({ length: 52 }, (_, i) => i);
+  for (let t = 0; t < 2000; t++) {
+    for (let i = 0; i < 7; i++) {
+      const j = rng.nextInt(i, 51);
+      const tmp = deck[i];
+      deck[i] = deck[j];
+      deck[j] = tmp;
+    }
+    const hand = deck.slice(0, 7);
+    assert.equal(addon.evalHand(Int32Array.from(hand)), evaluateHand(hand));
+  }
+
+  const riverNet = loadRiverValueNetCached();
+  const turnNet = loadTurnValueNetCached();
+  assert.ok(riverNet, "Expected Phase-4 RiverValueNet checkpoint");
+  assert.ok(turnNet, "Expected Phase-4 TurnValueNet checkpoint");
+
+  const makePostflopTable = (targetStreet: Street): PokerTable => {
+    const tbl = new PokerTable({
+      maxSeats: 2,
+      smallBlind: 10,
+      bigBlind: 20,
+      startingStack: 2000,
+      rng: new Rng(54321)
+    });
+    tbl.seatPlayer("opp", "Opp", { preferredSeat: 0 });
+    tbl.seatPlayer("hero", "Hero", { preferredSeat: 1 });
+    tbl.startHand();
+    while (tbl.street !== targetStreet && tbl.actionSeat >= 0) {
+      const s = tbl.actionSeat;
+      const legal = tbl.getLegalActions(s);
+      if (tbl.street === Street.PREFLOP && tbl.raisesThisStreet === 0 && legal.canRaise) {
+        tbl.applyAction(s, "raise", Math.min(legal.maxRaiseTo, 50));
+      } else if (legal.canCheck) {
+        tbl.applyAction(s, "check", 0);
+      } else {
+        tbl.applyAction(s, "call", 0);
+      }
+    }
+    const s0 = tbl.actionSeat;
+    const l0 = tbl.getLegalActions(s0);
+    if (l0.canRaise) {
+      tbl.applyAction(s0, "raise", Math.min(l0.maxRaiseTo, Math.max(l0.minRaiseTo, Math.trunc(tbl.pot * 0.6))));
+    }
+    return tbl;
+  };
+
+  // River parity: Native C++ vs pure JS fallback
+  const rTable = makePostflopTable(Street.RIVER);
+  const rSeat = rTable.actionSeat;
+  const rNative = solveHeadsUpSubgame(rTable, rSeat, undefined, new Rng(9), {
+    riverIterations: 32,
+    useSafeGadget: false,
+    multiContWeight: 0
+  });
+  const rJs = solveHeadsUpSubgame(rTable, rSeat, undefined, new Rng(9), {
+    riverIterations: 32,
+    useSafeGadget: false,
+    multiContWeight: 0,
+    forceJsFallback: true
+  });
+  assert.ok(rNative && rJs);
+  for (let i = 0; i < rNative.actions.length; i++) {
+    assert.ok(
+      Math.abs(rNative.actions[i].evBb - rJs.actions[i].evBb) < 1e-4,
+      `River EV mismatch: ${rNative.actions[i].evBb} vs ${rJs.actions[i].evBb}`
+    );
+  }
+
+  // Turn + Safe Gadget & Flop + TurnValueNet sanity
+  const tTable = makePostflopTable(Street.TURN);
+  const tSol = solveHeadsUpSubgame(tTable, tTable.actionSeat, undefined, new Rng(9), {
+    enableTurn: true,
+    turnIterations: 10,
+    turnRunoutSamples: 12,
+    useSafeGadget: true,
+    multiContWeight: 0.1
+  });
+  assert.ok(tSol && tSol.actions.length >= 2);
+  for (const a of tSol.actions) assert.ok(Number.isFinite(a.evBb) && Number.isFinite(a.prob));
+
+  const fTable = makePostflopTable(Street.FLOP);
+  const fSol = solveHeadsUpSubgame(fTable, fTable.actionSeat, undefined, new Rng(9), {
+    enableFlop: true,
+    flopIterations: 8,
+    flopRunoutSamples: 8,
+    useTurnValueNet: true,
+    useSafeGadget: true
+  });
+  assert.ok(fSol && fSol.actions.length >= 2);
+  for (const a of fSol.actions) assert.ok(Number.isFinite(a.evBb) && Number.isFinite(a.prob));
+});
+
+test("Phase-4 169-class PreflopTable has valid GTO frequencies and canonical ordering", () => {
+  const tbl = loadPreflopTableCached();
+  assert.ok(tbl, "Expected trained checkpoints/preflop_mccfr.json");
+  const aaIdx = canonicalHandIndex(cardFromStr("As"), cardFromStr("Ah"));
+  const trashIdx = canonicalHandIndex(cardFromStr("7s"), cardFromStr("2d"));
+  assert.notEqual(aaIdx, trashIdx);
+
+  const huOpen = tbl.data.spots["HU_deep_SB_OPEN"];
+  assert.ok(huOpen, "Expected HU_deep_SB_OPEN spot");
+  const m = huOpen.actions.length;
+  const foldIdx = huOpen.actions.indexOf("fold");
+  assert.ok(foldIdx >= 0);
+
+  let aaSum = 0;
+  let trashSum = 0;
+  for (let a = 0; a < m; a++) {
+    aaSum += huOpen.probs[aaIdx * m + a];
+    trashSum += huOpen.probs[trashIdx * m + a];
+  }
+  assert.ok(Math.abs(aaSum - 1) < 0.01);
+  assert.ok(Math.abs(trashSum - 1) < 0.01);
+  assert.ok(huOpen.probs[aaIdx * m + foldIdx] < 0.05, "AA should almost never fold preflop");
+  assert.ok(huOpen.probs[trashIdx * m + foldIdx] > 0.5, "72o should mostly fold HU deep");
+
+  // 6-Max BTN should open wider than EP
+  const epOpen = tbl.data.spots["6M_deep_EP_OPEN"];
+  const btnOpen = tbl.data.spots["6M_deep_BTN_OPEN"];
+  assert.ok(epOpen && btnOpen);
+  const avgFold = (spot: typeof epOpen) => {
+    const fi = spot.actions.indexOf("fold");
+    const sm = spot.actions.length;
+    let sum = 0;
+    for (let h = 0; h < 169; h++) sum += spot.probs[h * sm + fi];
+    return sum / 169;
+  };
+  assert.ok(avgFold(epOpen) > avgFold(btnOpen) + 0.15, "EP should fold significantly more than BTN");
+});
+
+test("Client poker hand rankings catalog and live evaluator cover all 10 ranks plus preflop", () => {
+  assert.equal(POKER_HAND_RANKINGS.length, 10);
+  assert.equal(POKER_HAND_RANKINGS[0].rank, 1);
+  assert.equal(POKER_HAND_RANKINGS[0].name, "Royal Flush");
+  assert.equal(POKER_HAND_RANKINGS[9].rank, 10);
+  assert.equal(POKER_HAND_RANKINGS[9].name, "High Card");
+
+  // Preflop
+  const prePair = evaluateCurrentPlayerHand(["As", "Ah"], []);
+  assert.equal(prePair?.rank, 9);
+  assert.equal(prePair?.isPreflop, true);
+
+  const preHigh = evaluateCurrentPlayerHand(["Ks", "Qd"], []);
+  assert.equal(preHigh?.rank, 10);
+  assert.equal(preHigh?.isPreflop, true);
+
+  // All 10 postflop ranks
+  assert.equal(evaluateCurrentPlayerHand(["Ad", "Kd"], ["Qd", "Jd", "Td", "2c", "3s"])?.rank, 1);
+  assert.equal(evaluateCurrentPlayerHand(["Js", "Ts"], ["9s", "8s", "7s", "2d", "Kc"])?.rank, 2);
+  assert.equal(evaluateCurrentPlayerHand(["9h", "9c"], ["9d", "9s", "Kh", "2c", "4d"])?.rank, 3);
+  assert.equal(evaluateCurrentPlayerHand(["Ah", "Ac"], ["Ad", "3s", "3h", "7c", "2d"])?.rank, 4);
+  assert.equal(evaluateCurrentPlayerHand(["Kc", "Tc"], ["8c", "7c", "5c", "2d", "9h"])?.rank, 5);
+  assert.equal(evaluateCurrentPlayerHand(["Th", "9c"], ["8d", "7s", "6h", "2c", "Kd"])?.rank, 6);
+  // Wheel straight A-2-3-4-5
+  assert.equal(evaluateCurrentPlayerHand(["As", "2d"], ["3c", "4h", "5s", "Kd", "9c"])?.rank, 6);
+  assert.equal(evaluateCurrentPlayerHand(["7h", "7d"], ["7c", "Qs", "3h", "2d", "9s"])?.rank, 7);
+  assert.equal(evaluateCurrentPlayerHand(["Jh", "Jc"], ["5d", "5s", "7h", "2c", "Kd"])?.rank, 8);
+  assert.equal(evaluateCurrentPlayerHand(["Ah", "Ac"], ["Kd", "Js", "7h", "2c", "4d"])?.rank, 9);
+  assert.equal(evaluateCurrentPlayerHand(["Kh", "Qc"], ["8d", "7s", "2h", "4c", "9d"])?.rank, 10);
+});
 

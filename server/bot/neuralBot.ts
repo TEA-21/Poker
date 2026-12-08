@@ -12,6 +12,8 @@ import {
 } from "./abstraction";
 import { BaseBot } from "./interface";
 import { OpponentTracker } from "./opponentModel";
+import { loadPreflopTableCached } from "./preflopTable";
+import { solveHeadsUpSubgame } from "./subgameSolver";
 
 export const FEATURE_DIM = 64;
 export const NEURAL_ACTION_COUNT = 6;
@@ -637,6 +639,25 @@ function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfolio | nu
   }
 }
 
+export interface NeuralSubgameConfig {
+  useRangeModel?: boolean;
+  enableRnr?: boolean;
+  riverLeadBlend?: number;
+  turnFacingBlend?: number;
+  turnLeadBlend?: number;
+  flopFacingBlend?: number;
+  flopLeadBlend?: number;
+  usePreflopTable?: boolean;
+  preflopTableBlend?: number;
+  useSafeGadget?: boolean;
+  multiContWeight?: number;
+  riverIterations?: number;
+  turnIterations?: number;
+  turnRunoutSamples?: number;
+  flopIterations?: number;
+  flopRunoutSamples?: number;
+}
+
 export class NeuralBot implements BaseBot {
   public readonly name = "NeuralBot";
   private readonly portfolio: NeuralPolicyPortfolio;
@@ -646,6 +667,24 @@ export class NeuralBot implements BaseBot {
   private readonly riskPenalty: number;
   private readonly searchSamples: number;
   private readonly allowDeepShove: boolean;
+  private readonly useRiverSubgameSolver: boolean;
+  private readonly riverLeadBlend: number;
+  private readonly useRangeModel: boolean;
+  private readonly enableRnr: boolean;
+  private readonly turnFacingBlend: number;
+  private readonly turnLeadBlend: number;
+  private readonly flopFacingBlend: number;
+  private readonly flopLeadBlend: number;
+  private readonly usePreflopTable: boolean;
+  private readonly preflopTableBlend: number;
+  private readonly useSafeGadget: boolean;
+  private readonly multiContWeight: number;
+  private readonly riverIterations: number;
+  private readonly turnIterations: number;
+  private readonly turnRunoutSamples: number;
+  private readonly flopIterations: number;
+  private readonly flopRunoutSamples: number;
+  private readonly solverRng: Rng;
   private lastHandNumber = -1;
   private activePolicy: TwinNeuralEnsemble;
 
@@ -656,14 +695,35 @@ export class NeuralBot implements BaseBot {
     temperature = 0.025,
     riskPenalty = 0.48,
     searchSamples = 6,
-    allowDeepShove = false
+    allowDeepShove = false,
+    useRiverSubgameSolver = true,
+    riverLeadBlend = 0.0,
+    subgameConfig?: NeuralSubgameConfig
   ) {
     this.rollouts = rollouts;
     this.rng = new Rng(seed);
+    this.solverRng = new Rng(seed !== undefined ? seed + 7919 : undefined);
     this.temperature = temperature;
     this.riskPenalty = riskPenalty;
     this.searchSamples = searchSamples;
     this.allowDeepShove = allowDeepShove;
+    this.useRiverSubgameSolver = useRiverSubgameSolver;
+    this.riverLeadBlend = subgameConfig?.riverLeadBlend ?? (riverLeadBlend > 0 ? riverLeadBlend : 0.28);
+    this.useRangeModel = subgameConfig?.useRangeModel ?? true;
+    this.enableRnr = subgameConfig?.enableRnr ?? true;
+    this.turnFacingBlend = subgameConfig?.turnFacingBlend ?? 0.48;
+    this.turnLeadBlend = subgameConfig?.turnLeadBlend ?? 0.0;
+    this.flopFacingBlend = subgameConfig?.flopFacingBlend ?? 0.0;
+    this.flopLeadBlend = subgameConfig?.flopLeadBlend ?? 0.0;
+    this.usePreflopTable = subgameConfig?.usePreflopTable ?? false;
+    this.preflopTableBlend = subgameConfig?.preflopTableBlend ?? 0.0;
+    this.useSafeGadget = subgameConfig?.useSafeGadget ?? true;
+    this.multiContWeight = subgameConfig?.multiContWeight ?? 0.1;
+    this.riverIterations = subgameConfig?.riverIterations ?? 52;
+    this.turnIterations = subgameConfig?.turnIterations ?? 12;
+    this.turnRunoutSamples = subgameConfig?.turnRunoutSamples ?? 14;
+    this.flopIterations = subgameConfig?.flopIterations ?? 10;
+    this.flopRunoutSamples = subgameConfig?.flopRunoutSamples ?? 8;
     if (source instanceof NeuralPolicyPortfolio) {
       this.portfolio = source;
     } else if (source instanceof TwinNeuralEnsemble) {
@@ -675,8 +735,8 @@ export class NeuralBot implements BaseBot {
         new NeuralPolicyPortfolio(
           [
             new TwinNeuralEnsemble(
-              new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, (seed ?? 7) + 1),
-              new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, (seed ?? 7) + 99)
+              new NeuralQNetwork(FEATURE_DIM, 96, 48, NEURAL_ACTION_COUNT, (seed ?? 7) + 1),
+              new NeuralQNetwork(FEATURE_DIM, 96, 48, NEURAL_ACTION_COUNT, (seed ?? 7) + 99)
             )
           ],
           [1]
@@ -718,6 +778,50 @@ export class NeuralBot implements BaseBot {
     qValues[0] = 0.0;
 
     const seat = table.seats[seatIdx];
+    if (
+      this.searchSamples > 0 &&
+      this.usePreflopTable &&
+      this.preflopTableBlend > 0 &&
+      seat &&
+      table.street === Street.PREFLOP &&
+      table.raisesThisStreet <= 2
+    ) {
+      const pfTbl = loadPreflopTableCached();
+      const pf = pfTbl ? pfTbl.lookupNeuralProbs(table, seatIdx) : null;
+      if (pf) {
+        const p6 = pf.probs6;
+        // Scale down GTO preflop prior when opponent is clearly extreme (let tracker exploit)
+        const agg = tracker?.getAggressorProfile(table, seatIdx) ?? null;
+        let gtoScale = this.preflopTableBlend;
+        if (agg && (agg.preflopShovePct > 0.28 || agg.fourBetPct > 0.38 || agg.largeOpenPct > 0.4)) {
+          gtoScale *= 0.35;
+        }
+        const eps = 0.015;
+        if (legalIndices.includes(0)) {
+          // Facing a bet/blind: anchor log-odds relative to fold (qValues[0] === 0)
+          const logFold = Math.log(Math.max(eps, p6[0]));
+          for (const a of legalIndices) {
+            if (a === 0) continue;
+            // Map action 4 (large open) partially to action 3 if table has no separate open_lg
+            const pa = a === 4 && p6[4] < eps ? p6[3] * 0.45 : p6[a];
+            const logRatio = Math.log(Math.max(eps, pa)) - logFold;
+            const bonus = Math.max(-0.32, Math.min(0.32, 0.095 * logRatio));
+            qValues[a] += gtoScale * bonus;
+          }
+        } else if (legalIndices.includes(1)) {
+          // Can check (e.g. BB vs limp): anchor relative to check
+          const logCheck = Math.log(Math.max(eps, p6[1]));
+          for (const a of legalIndices) {
+            if (a <= 1) continue;
+            const pa = a === 4 && p6[4] < eps ? p6[3] * 0.45 : p6[a];
+            const logRatio = Math.log(Math.max(eps, pa)) - logCheck;
+            const bonus = Math.max(-0.28, Math.min(0.28, 0.09 * logRatio));
+            qValues[a] += gtoScale * bonus;
+          }
+        }
+      }
+    }
+
     if (
       this.searchSamples > 0 &&
       tracker &&
@@ -826,7 +930,142 @@ export class NeuralBot implements BaseBot {
       }
     }
 
+    let usedSubgameSolver = false;
     if (
+      this.searchSamples > 0 &&
+      this.useRiverSubgameSolver &&
+      (table.street === Street.RIVER ||
+        table.street === Street.TURN ||
+        table.street === Street.FLOP) &&
+      seat
+    ) {
+      let huOpps = 0;
+      let oppAllInSub = false;
+      for (const s of table.seats) {
+        if (s && s.seatIdx !== seatIdx && s.inHand && !s.folded) {
+          huOpps += 1;
+          if (s.stack === 0) oppAllInSub = true;
+        }
+      }
+      const isRiver = table.street === Street.RIVER;
+      const isTurn = table.street === Street.TURN;
+      const isFlop = table.street === Street.FLOP;
+      const potBeforeSub = Math.max(table.bigBlind, table.pot - legal.callAmount);
+      const meaningfulBet =
+        legal.callAmount >= potBeforeSub * 0.3 || table.raisesThisStreet >= 2;
+      const wantRiver = isRiver && huOpps === 1 && (legal.callAmount > 0 || this.riverLeadBlend > 0);
+      const wantTurn =
+        isTurn &&
+        huOpps === 1 &&
+        !oppAllInSub &&
+        ((legal.callAmount > 0 && meaningfulBet && this.turnFacingBlend > 0) ||
+          (legal.callAmount === 0 && this.turnLeadBlend > 0));
+      const wantFlop =
+        isFlop &&
+        huOpps === 1 &&
+        !oppAllInSub &&
+        ((legal.callAmount > 0 && meaningfulBet && this.flopFacingBlend > 0) ||
+          (legal.callAmount === 0 && this.flopLeadBlend > 0));
+
+      if (wantRiver || wantTurn || wantFlop) {
+        const sol = solveHeadsUpSubgame(table, seatIdx, tracker, this.solverRng, {
+          riverIterations: legal.callAmount > 0 ? this.riverIterations : Math.max(28, this.riverIterations - 8),
+          turnIterations: this.turnIterations,
+          turnRunoutSamples: this.turnRunoutSamples,
+          flopIterations: this.flopIterations,
+          flopRunoutSamples: this.flopRunoutSamples,
+          enableTurn: wantTurn,
+          enableFlop: wantFlop,
+          enableRnr: this.enableRnr && (legal.callAmount === 0 || isRiver),
+          useRangeModel: this.useRangeModel,
+          useRiverValueNet: true,
+          useTurnValueNet: wantFlop,
+          useSafeGadget: this.useSafeGadget,
+          multiContWeight: this.multiContWeight
+        });
+        if (sol) {
+          const bb = Math.max(1, table.bigBlind);
+          const potScale = Math.max(bb * 3, table.pot + legal.callAmount);
+          if (legal.callAmount > 0) {
+            const potBefore = Math.max(bb, table.pot - legal.callAmount);
+            const facingAllInR =
+              legal.callAmount >= seat.stack * 0.72 || oppAllInSub;
+            const facingBigR =
+              !facingAllInR &&
+              (legal.callAmount >= potBefore * 0.95 || legal.callAmount >= seat.stack * 0.45);
+            const alpha = isRiver
+              ? facingAllInR
+                ? 0.85
+                : facingBigR
+                  ? 0.8
+                  : 0.72
+              : isTurn
+                ? this.turnFacingBlend
+                : this.flopFacingBlend;
+            const solverEvByNeural = new Map<number, number>();
+            let bestRaiseEv = -999;
+            for (const a of sol.actions) {
+              const normEv = (a.evBb * bb) / potScale;
+              const prev = solverEvByNeural.get(a.neuralIdx);
+              if (prev === undefined || normEv > prev) {
+                solverEvByNeural.set(a.neuralIdx, normEv);
+              }
+              if (a.kind === "raise" && normEv > bestRaiseEv) {
+                bestRaiseEv = normEv;
+              }
+            }
+            const callEv = solverEvByNeural.get(1);
+            if (callEv !== undefined) {
+              qValues[1] = (1 - alpha) * qValues[1] + alpha * callEv;
+            }
+            for (const idx of legalIndices) {
+              if (idx < 2) continue;
+              const se = solverEvByNeural.get(idx);
+              if (se !== undefined) {
+                qValues[idx] = (1 - alpha) * qValues[idx] + alpha * se;
+              } else if (bestRaiseEv > -900) {
+                qValues[idx] = (1 - alpha) * qValues[idx] + alpha * (bestRaiseEv - 0.015);
+              } else if (callEv !== undefined) {
+                qValues[idx] = (1 - alpha) * qValues[idx] + alpha * (callEv - 0.03);
+              }
+            }
+            usedSubgameSolver = true;
+          } else {
+            const checkAct = sol.actions.find((a) => a.kind === "check");
+            const checkEvBb = checkAct ? checkAct.evBb : 0;
+            const alpha = isRiver
+              ? this.riverLeadBlend
+              : isTurn
+                ? this.turnLeadBlend
+                : this.flopLeadBlend;
+            const solverDeltaByNeural = new Map<number, number>();
+            let bestBetDelta = -999;
+            for (const a of sol.actions) {
+              if (a.kind !== "raise") continue;
+              const deltaNorm = ((a.evBb - checkEvBb) * bb) / potScale;
+              const prev = solverDeltaByNeural.get(a.neuralIdx);
+              if (prev === undefined || deltaNorm > prev) {
+                solverDeltaByNeural.set(a.neuralIdx, deltaNorm);
+              }
+              if (deltaNorm > bestBetDelta) bestBetDelta = deltaNorm;
+            }
+            const qCheck = qValues[1];
+            for (const idx of legalIndices) {
+              if (idx < 2) continue;
+              const sd = solverDeltaByNeural.get(idx);
+              const effDelta =
+                sd !== undefined ? sd : bestBetDelta > -900 ? bestBetDelta - 0.015 : 0;
+              const neuralDelta = qValues[idx] - qCheck;
+              qValues[idx] = qCheck + (1 - alpha) * neuralDelta + alpha * effDelta;
+            }
+            usedSubgameSolver = true;
+          }
+        }
+      }
+    }
+
+    if (
+      !usedSubgameSolver &&
       this.searchSamples > 0 &&
       legal.callAmount > 0 &&
       legalIndices.includes(0) &&

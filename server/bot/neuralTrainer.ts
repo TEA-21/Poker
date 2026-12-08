@@ -2120,7 +2120,7 @@ export class TwinNeuralFQITrainer {
     extraOpps?: Record<string, BaseBot>
   ): number {
     const buildBot = (k: string, bSeed: number): BaseBot => {
-      if (k === "neural") return new NeuralBot(heroSource, 20, bSeed, 0.025, 0.48, 6);
+      if (k === "neural") return new NeuralBot(heroSource, 20, bSeed, 0.025, 0.48, 6, false, false);
       if (extraOpps && extraOpps[k]) return extraOpps[k];
       if (k === "cfr") return new CFRBot(this.cfrCheckpoint, 20, bSeed);
       if (k === "tag") return new TAGBot(20, bSeed);
@@ -2398,7 +2398,9 @@ export class TwinNeuralFQITrainer {
     adversaries: Array<{ name: string; botFactory: (seed: number, rollouts: number) => BaseBot }>,
     handsTotal: number,
     epochs: number,
-    seedOffset: number
+    seedOffset: number,
+    h1Dim = 96,
+    h2Dim = 48
   ): TwinNeuralEnsemble {
     const samples: QSample[] = [];
     const bigBlind = 20;
@@ -2459,8 +2461,8 @@ export class TwinNeuralFQITrainer {
       const useCfrExplore = sIdx % 2 === 0;
       const heroBehavior: BaseBot = useCfrExplore
         ? new CFRBot(this.cfrCheckpoint, 14, seedOffset + sIdx * 31)
-        : new NeuralBot(basePortfolio, 14, seedOffset + sIdx * 31, 0.05, 0.45, 4);
-      const heroCont: BaseBot = new NeuralBot(basePortfolio, 12, seedOffset + sIdx * 37, 0.02, 0.45, 4);
+        : new NeuralBot(basePortfolio, 14, seedOffset + sIdx * 31, 0.05, 0.45, 4, false, false);
+      const heroCont: BaseBot = new NeuralBot(basePortfolio, 12, seedOffset + sIdx * 37, 0.02, 0.45, 4, false, false);
 
       const bots: BaseBot[] = [heroBehavior];
       const fastOpp: Array<BaseBot | null> = [null];
@@ -2523,12 +2525,12 @@ export class TwinNeuralFQITrainer {
 
           try {
             table.applyAction(seatIdx, act, amt);
-            tracker.recordAction(seat.playerId, stBefore, act, ctx);
+            tracker.recordAction(seat.playerId, stBefore, act, { ...ctx, betAmount: amt });
           } catch {
             const legal = table.getLegalActions(seatIdx);
             const fb = legal.canCheck ? "check" : "fold";
             table.applyAction(seatIdx, fb, 0);
-            tracker.recordAction(seat.playerId, stBefore, fb, ctx);
+            tracker.recordAction(seat.playerId, stBefore, fb, { ...ctx, betAmount: 0 });
           }
           guard += 1;
         }
@@ -2541,10 +2543,10 @@ export class TwinNeuralFQITrainer {
       if ((i & 1) === 0) sA.push(samples[i]);
       else sB.push(samples[i]);
     }
-    const netA = new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, seedOffset + 311);
-    const netB = new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, seedOffset + 619);
-    this.fitSingleNet(netA, sA, epochs, 160, 0.0028);
-    this.fitSingleNet(netB, sB, epochs, 160, 0.0028);
+    const netA = new NeuralQNetwork(FEATURE_DIM, h1Dim, h2Dim, NEURAL_ACTION_COUNT, seedOffset + 311);
+    const netB = new NeuralQNetwork(FEATURE_DIM, h1Dim, h2Dim, NEURAL_ACTION_COUNT, seedOffset + 619);
+    this.fitSingleNet(netA, sA, epochs, 160, 0.0024);
+    this.fitSingleNet(netB, sB, epochs, 160, 0.0024);
     return new TwinNeuralEnsemble(netA, netB);
   }
 
@@ -2598,10 +2600,10 @@ export class TwinNeuralFQITrainer {
         else splitB.push(replay[i]);
       }
 
-      const freshNetA = new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, 100 + gen * 31);
-      const freshNetB = new NeuralQNetwork(FEATURE_DIM, 64, 36, NEURAL_ACTION_COUNT, 700 + gen * 37);
-      const lossA = this.fitSingleNet(freshNetA, splitA, epochsPerGen, 160, 0.0028);
-      const lossB = this.fitSingleNet(freshNetB, splitB, epochsPerGen, 160, 0.0028);
+      const freshNetA = new NeuralQNetwork(FEATURE_DIM, 96, 48, NEURAL_ACTION_COUNT, 100 + gen * 31);
+      const freshNetB = new NeuralQNetwork(FEATURE_DIM, 96, 48, NEURAL_ACTION_COUNT, 700 + gen * 37);
+      const lossA = this.fitSingleNet(freshNetA, splitA, epochsPerGen, 160, 0.0024);
+      const lossB = this.fitSingleNet(freshNetB, splitB, epochsPerGen, 160, 0.0024);
 
       this.ensemble = new TwinNeuralEnsemble(freshNetA, freshNetB);
       candidates.push(this.ensemble.clone());

@@ -79,160 +79,182 @@ export class Deck {
   }
 }
 
-function findStraightHigh(rankMask: number): number {
-  for (let high = 14; high >= 5; high--) {
-    if (high === 5) {
-      const wheel = (1 << 14) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
-      if ((rankMask & wheel) === wheel) {
-        return 5;
-      }
-    } else {
+const STRAIGHT_HIGH_LUT = new Uint8Array(8192);
+const TOP5_PACKED_LUT = new Int32Array(8192);
+
+{
+  for (let mask = 0; mask < 8192; mask++) {
+    let sh = 0;
+    for (let high = 12; high >= 4; high--) {
       const seq = 0b11111 << (high - 4);
-      if ((rankMask & seq) === seq) {
-        return high;
+      if ((mask & seq) === seq) {
+        sh = high + 2;
+        break;
       }
     }
+    if (sh === 0) {
+      const wheel = (1 << 12) | 0b1111;
+      if ((mask & wheel) === wheel) sh = 5;
+    }
+    STRAIGHT_HIGH_LUT[mask] = sh;
+
+    let packed = 0;
+    let shift = 16;
+    let taken = 0;
+    for (let bit = 12; bit >= 0; bit--) {
+      if ((mask & (1 << bit)) !== 0) {
+        packed |= (bit + 2) << shift;
+        shift -= 4;
+        taken += 1;
+        if (taken === 5) break;
+      }
+    }
+    TOP5_PACKED_LUT[mask] = packed;
   }
-  return 0;
 }
 
-function packScore(category: number, kickers: readonly number[]): number {
-  let score = category << 20;
-  let shift = 16;
-  const limit = Math.min(5, kickers.length);
-  for (let i = 0; i < limit; i++) {
-    score |= (kickers[i] & 0xf) << shift;
-    shift -= 4;
-  }
-  return score;
-}
+const EVAL_RANK_COUNTS = new Uint8Array(13);
 
 export function evaluateHand(cards: readonly number[]): number {
-  if (cards.length < 5) {
+  const len = cards.length;
+  if (len < 5) {
     throw new Error("At least 5 cards are required to evaluate a hand.");
   }
 
-  const rankCounts = new Int32Array(15);
-  const suitMasks = new Int32Array(4);
-  const suitCounts = new Int32Array(4);
-  let allRankMask = 0;
+  EVAL_RANK_COUNTS.fill(0);
+  let sm0 = 0;
+  let sm1 = 0;
+  let sm2 = 0;
+  let sm3 = 0;
+  let sc0 = 0;
+  let sc1 = 0;
+  let sc2 = 0;
+  let sc3 = 0;
+  let allMask = 0;
 
-  for (let i = 0; i < cards.length; i++) {
+  for (let i = 0; i < len; i++) {
     const c = cards[i];
-    const r = Math.floor(c / 4) + 2;
-    const s = c % 4;
-    rankCounts[r] += 1;
-    suitCounts[s] += 1;
-    suitMasks[s] |= 1 << r;
-    allRankMask |= 1 << r;
-  }
-
-  let flushSuit = -1;
-  for (let s = 0; s < 4; s++) {
-    if (suitCounts[s] >= 5) {
-      flushSuit = s;
-      break;
+    const r = c >> 2;
+    const s = c & 3;
+    const bit = 1 << r;
+    EVAL_RANK_COUNTS[r] += 1;
+    allMask |= bit;
+    if (s === 0) {
+      sm0 |= bit;
+      sc0 += 1;
+    } else if (s === 1) {
+      sm1 |= bit;
+      sc1 += 1;
+    } else if (s === 2) {
+      sm2 |= bit;
+      sc2 += 1;
+    } else {
+      sm3 |= bit;
+      sc3 += 1;
     }
   }
 
-  if (flushSuit !== -1) {
-    const sfHigh = findStraightHigh(suitMasks[flushSuit]);
-    if (sfHigh) {
-      return packScore(8, [sfHigh]);
+  const flushMask = sc0 >= 5 ? sm0 : sc1 >= 5 ? sm1 : sc2 >= 5 ? sm2 : sc3 >= 5 ? sm3 : 0;
+  if (flushMask !== 0) {
+    const sfHigh = STRAIGHT_HIGH_LUT[flushMask];
+    if (sfHigh !== 0) {
+      return (8 << 20) | (sfHigh << 16);
     }
   }
 
   let quads = 0;
-  const trips: number[] = [];
-  const pairs: number[] = [];
-  const singles: number[] = [];
+  let trip1 = 0;
+  let trip2 = 0;
+  let pair1 = 0;
+  let pair2 = 0;
 
-  for (let r = 14; r >= 2; r--) {
-    const cnt = rankCounts[r];
+  for (let r = 12; r >= 0; r--) {
+    const cnt = EVAL_RANK_COUNTS[r];
     if (cnt === 4) {
-      quads = r;
+      quads = r + 2;
     } else if (cnt === 3) {
-      trips.push(r);
+      if (trip1 === 0) trip1 = r + 2;
+      else if (trip2 === 0) trip2 = r + 2;
     } else if (cnt === 2) {
-      pairs.push(r);
-    } else if (cnt === 1) {
-      singles.push(r);
+      if (pair1 === 0) pair1 = r + 2;
+      else if (pair2 === 0) pair2 = r + 2;
     }
   }
 
-  if (quads) {
+  if (quads !== 0) {
     let kicker = 0;
-    for (let r = 14; r >= 2; r--) {
-      if (r !== quads && rankCounts[r] > 0) {
-        kicker = r;
+    const qIdx = quads - 2;
+    for (let r = 12; r >= 0; r--) {
+      if (r !== qIdx && EVAL_RANK_COUNTS[r] > 0) {
+        kicker = r + 2;
         break;
       }
     }
-    return packScore(7, [quads, kicker]);
+    return (7 << 20) | (quads << 16) | (kicker << 12);
   }
 
-  if (trips.length > 0 && (trips.length >= 2 || pairs.length > 0)) {
-    const topTrip = trips[0];
-    const topPair =
-      trips.length >= 2 && (pairs.length === 0 || trips[1] > pairs[0]) ? trips[1] : pairs[0];
-    return packScore(6, [topTrip, topPair]);
+  if (trip1 !== 0 && (trip2 !== 0 || pair1 !== 0)) {
+    const topPair = trip2 > pair1 ? trip2 : pair1;
+    return (6 << 20) | (trip1 << 16) | (topPair << 12);
   }
 
-  if (flushSuit !== -1) {
-    const fMask = suitMasks[flushSuit];
-    const flushRanks: number[] = [];
-    for (let r = 14; r >= 2; r--) {
-      if ((fMask & (1 << r)) !== 0) {
-        flushRanks.push(r);
-        if (flushRanks.length === 5) break;
+  if (flushMask !== 0) {
+    return (5 << 20) | TOP5_PACKED_LUT[flushMask];
+  }
+
+  const stHigh = STRAIGHT_HIGH_LUT[allMask];
+  if (stHigh !== 0) {
+    return (4 << 20) | (stHigh << 16);
+  }
+
+  if (trip1 !== 0) {
+    const tIdx = trip1 - 2;
+    let k1 = 0;
+    let k2 = 0;
+    for (let r = 12; r >= 0; r--) {
+      if (r !== tIdx && EVAL_RANK_COUNTS[r] > 0) {
+        if (k1 === 0) k1 = r + 2;
+        else {
+          k2 = r + 2;
+          break;
+        }
       }
     }
-    return packScore(5, flushRanks);
+    return (3 << 20) | (trip1 << 16) | (k1 << 12) | (k2 << 8);
   }
 
-  const stHigh = findStraightHigh(allRankMask);
-  if (stHigh) {
-    return packScore(4, [stHigh]);
-  }
-
-  if (trips.length > 0) {
-    const topTrip = trips[0];
-    const kickers: number[] = [];
-    for (let r = 14; r >= 2; r--) {
-      if (r !== topTrip && rankCounts[r] > 0) {
-        kickers.push(r);
-        if (kickers.length === 2) break;
-      }
-    }
-    return packScore(3, [topTrip, ...kickers]);
-  }
-
-  if (pairs.length >= 2) {
-    const p1 = pairs[0];
-    const p2 = pairs[1];
+  if (pair2 !== 0) {
+    const p1Idx = pair1 - 2;
+    const p2Idx = pair2 - 2;
     let kicker = 0;
-    for (let r = 14; r >= 2; r--) {
-      if (r !== p1 && r !== p2 && rankCounts[r] > 0) {
-        kicker = r;
+    for (let r = 12; r >= 0; r--) {
+      if (r !== p1Idx && r !== p2Idx && EVAL_RANK_COUNTS[r] > 0) {
+        kicker = r + 2;
         break;
       }
     }
-    return packScore(2, [p1, p2, kicker]);
+    return (2 << 20) | (pair1 << 16) | (pair2 << 12) | (kicker << 8);
   }
 
-  if (pairs.length === 1) {
-    const p1 = pairs[0];
-    const kickers: number[] = [];
-    for (let r = 14; r >= 2; r--) {
-      if (r !== p1 && rankCounts[r] > 0) {
-        kickers.push(r);
-        if (kickers.length === 3) break;
+  if (pair1 !== 0) {
+    const p1Idx = pair1 - 2;
+    let k1 = 0;
+    let k2 = 0;
+    let k3 = 0;
+    for (let r = 12; r >= 0; r--) {
+      if (r !== p1Idx && EVAL_RANK_COUNTS[r] > 0) {
+        if (k1 === 0) k1 = r + 2;
+        else if (k2 === 0) k2 = r + 2;
+        else {
+          k3 = r + 2;
+          break;
+        }
       }
     }
-    return packScore(1, [p1, ...kickers]);
+    return (1 << 20) | (pair1 << 16) | (k1 << 12) | (k2 << 8) | (k3 << 4);
   }
 
-  return packScore(0, singles.slice(0, 5));
+  return TOP5_PACKED_LUT[allMask];
 }
 
 const RANK_SINGULAR: Record<number, string> = {
