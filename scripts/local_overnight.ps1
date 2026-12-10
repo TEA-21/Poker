@@ -8,6 +8,7 @@ param(
     [int]$Workers = 6,
     [int]$TorchThreads = 4,
     [int]$Seed = 202608,
+    [double]$MaxRuntimeMin = 0,
     [switch]$Resume,
     [switch]$KeepData,
     [switch]$NoPromote
@@ -72,6 +73,7 @@ $pyArgs = @(
     "--workers", "$Workers",
     "--torch-threads", "$TorchThreads",
     "--seed", "$Seed",
+    "--max-runtime-min", "$MaxRuntimeMin",
     "--run-id", $runId,
     "--apply-latency-winner",
     "--apply-flop-winner"
