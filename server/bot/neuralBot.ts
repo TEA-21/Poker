@@ -597,20 +597,51 @@ export class NeuralPolicyPortfolio {
   }
 }
 
-const neuralCache = new Map<string, NeuralPolicyPortfolio>();
+function resolveCheckpointPath(checkpointPath: string | undefined, defaultRelPath: string): string {
+  const raw = checkpointPath ?? defaultRelPath;
+  const envDir = process.env.POKER_CHECKPOINT_DIR?.trim();
+  if (envDir) {
+    if (checkpointPath === undefined) {
+      return path.resolve(envDir, path.basename(defaultRelPath));
+    }
+    const norm = raw.replace(/\\/g, "/");
+    if (
+      norm.startsWith("checkpoints/") ||
+      norm.startsWith("./checkpoints/") ||
+      path.resolve(raw) === path.resolve(process.cwd(), "checkpoints", path.basename(raw))
+    ) {
+      return path.resolve(envDir, path.basename(raw));
+    }
+  }
+  return path.resolve(raw);
+}
+
+interface CachedEntry<T> {
+  mtimeMs: number;
+  size: number;
+  value: T;
+}
+
+const neuralCache = new Map<string, CachedEntry<NeuralPolicyPortfolio>>();
 
 export function clearNeuralPolicyCache(): void {
   neuralCache.clear();
 }
 
-export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfolio | null {
-  const resolvedPath = path.resolve(checkpointPath);
-  const existing = neuralCache.get(resolvedPath);
-  if (existing) return existing;
+export function loadPortfolioCached(checkpointPath?: string): NeuralPolicyPortfolio | null {
+  const resolvedPath = resolveCheckpointPath(checkpointPath, "checkpoints/neural_policy.json");
+  let stat: fs.Stats;
   try {
-    if (!fs.existsSync(resolvedPath)) {
-      return null;
-    }
+    stat = fs.statSync(resolvedPath);
+  } catch {
+    neuralCache.delete(resolvedPath);
+    return null;
+  }
+  const existing = neuralCache.get(resolvedPath);
+  if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+    return existing.value;
+  }
+  try {
     const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as TwinNeuralWeights | NeuralPortfolioWeights;
     if (parsed.version === 4 && "policies" in parsed && Array.isArray(parsed.policies)) {
@@ -622,7 +653,7 @@ export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfol
         return null;
       }
       const portfolio = NeuralPolicyPortfolio.fromWeights(parsed);
-      neuralCache.set(resolvedPath, portfolio);
+      neuralCache.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, value: portfolio });
       return portfolio;
     }
     if (
@@ -632,7 +663,7 @@ export function loadPortfolioCached(checkpointPath: string): NeuralPolicyPortfol
       parsed.actDim === NEURAL_ACTION_COUNT
     ) {
       const portfolio = new NeuralPolicyPortfolio([TwinNeuralEnsemble.fromWeights(parsed)], [1]);
-      neuralCache.set(resolvedPath, portfolio);
+      neuralCache.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, value: portfolio });
       return portfolio;
     }
     return null;
@@ -659,6 +690,8 @@ export interface NeuralSubgameConfig {
   flopIterations?: number;
   flopRunoutSamples?: number;
   checkpointDir?: string;
+  huPolicyPath?: string | null;
+  disableHuPolicy?: boolean;
 }
 
 export class NeuralBot implements BaseBot {
@@ -725,12 +758,13 @@ export class NeuralBot implements BaseBot {
     this.preflopTableBlend = subgameConfig?.preflopTableBlend ?? 0.0;
     this.useSafeGadget = subgameConfig?.useSafeGadget ?? true;
     this.multiContWeight = subgameConfig?.multiContWeight ?? 0.1;
-    this.riverIterations = subgameConfig?.riverIterations ?? 52;
+    this.riverIterations = subgameConfig?.riverIterations ?? 44;
     this.turnIterations = subgameConfig?.turnIterations ?? 12;
-    this.turnRunoutSamples = subgameConfig?.turnRunoutSamples ?? 14;
+    this.turnRunoutSamples = subgameConfig?.turnRunoutSamples ?? 12;
     this.flopIterations = subgameConfig?.flopIterations ?? 10;
     this.flopRunoutSamples = subgameConfig?.flopRunoutSamples ?? 8;
-    this.checkpointDir = subgameConfig?.checkpointDir;
+    const envDir = process.env.POKER_CHECKPOINT_DIR?.trim();
+    this.checkpointDir = subgameConfig?.checkpointDir ?? (envDir ? path.resolve(envDir) : undefined);
     if (source instanceof NeuralPolicyPortfolio) {
       this.portfolio = source;
       this.huPortfolio = null;
@@ -750,12 +784,20 @@ export class NeuralBot implements BaseBot {
           ],
           [1]
         );
-      const huPath = this.checkpointDir
-        ? path.join(this.checkpointDir, "neural_policy_hu.json")
-        : source
-          ? path.join(path.dirname(source), "neural_policy_hu.json")
+      if (subgameConfig?.disableHuPolicy) {
+        this.huPortfolio = null;
+      } else if (subgameConfig?.huPolicyPath !== undefined) {
+        this.huPortfolio = subgameConfig.huPolicyPath
+          ? loadPortfolioCached(subgameConfig.huPolicyPath)
           : null;
-      this.huPortfolio = huPath ? loadPortfolioCached(huPath) : null;
+      } else {
+        const huPath = this.checkpointDir
+          ? path.join(this.checkpointDir, "neural_policy_hu.json")
+          : source
+            ? path.join(path.dirname(source), "neural_policy_hu.json")
+            : null;
+        this.huPortfolio = huPath ? loadPortfolioCached(huPath) : null;
+      }
     }
     this.activePolicy = this.portfolio.getPrimary();
   }
@@ -778,6 +820,12 @@ export class NeuralBot implements BaseBot {
       }
     }
     return (dealt > 0 ? dealt : seated) === 2;
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.solverRng.reseed(seed + 7919);
+    this.lastHandNumber = -1;
   }
 
   private getPolicyForHand(table: PokerTable): TwinNeuralEnsemble {

@@ -21,6 +21,10 @@ export class TAGBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -266,6 +270,10 @@ export class LAGBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -483,6 +491,10 @@ export class RandomBot implements BaseBot {
 
   constructor(seed?: number) {
     this.rng = new Rng(seed);
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
   }
 
   act(table: PokerTable, seatIdx: number): [string, number] {

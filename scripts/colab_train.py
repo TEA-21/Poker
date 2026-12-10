@@ -15,6 +15,8 @@ Stages (runnable via --stage):
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+import gc
 import json
 import math
 import os
@@ -147,12 +149,126 @@ PRESETS: dict[str, dict[str, Any]] = {
         "gate_adv_hands": 1_200,
         "gate_sweep_hands": 1_600,
     },
+    "overnight": {
+        "preflop_iters": 6_000,
+        "preflop_rollouts": 500,
+        "river_subgames": 12_000,
+        "river_iters": 80,
+        "river_epochs": 22,
+        "turn_subgames": 5_500,
+        "turn_iters": 14,
+        "turn_epochs": 24,
+        "range_samples": 600_000,
+        "range_epochs": 24,
+        "psro_gens": 5,
+        "psro_hands_per_gen": 24_000,
+        "psro_oracle_hands": 2_000,
+        "psro_eval_hands": 1_200,
+        "psro_epochs": 22,
+        "gate_hu_hands": 4_000,
+        "gate_arena_hands": 3_000,
+        "gate_adv_hands": 1_000,
+        "gate_sweep_hands": 1_000,
+    },
 }
 
 
-def run_cmd(cmd: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
+class RuntimeBudgetExceeded(Exception):
+    pass
+
+
+def check_runtime_budget(start_time: float | None, max_runtime_min: float) -> None:
+    if start_time is None or max_runtime_min <= 0:
+        return
+    elapsed_min = (time.time() - start_time) / 60.0
+    if elapsed_min >= max_runtime_min:
+        raise RuntimeBudgetExceeded(
+            f"Elapsed {elapsed_min:.1f} min reached --max-runtime-min={max_runtime_min:.1f}"
+        )
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    check: bool = True,
+    env: dict[str, str | None] | None = None,
+    timeout_sec: int = 3600,
+) -> subprocess.CompletedProcess:
+    exe = shutil.which(cmd[0]) or cmd[0]
+    merged_env = os.environ.copy()
+    merged_env.pop("POKER_CHECKPOINT_DIR", None)
+    if env:
+        for k, v in env.items():
+            if v is None:
+                merged_env.pop(k, None)
+            else:
+                merged_env[k] = v
     print(f"\n$ {' '.join(cmd)}")
-    return subprocess.run(cmd, cwd=str(cwd), check=check)
+    return subprocess.run(
+        [exe, *cmd[1:]],
+        cwd=str(cwd),
+        check=check,
+        env=merged_env,
+        timeout=timeout_sec,
+    )
+
+
+def atomic_write_bytes(dst: Path, data: bytes) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f"{dst.name}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+
+
+def atomic_write_text(dst: Path, text: str) -> None:
+    atomic_write_bytes(dst, text.encode("utf-8"))
+
+
+def atomic_copy_json(src: Path, dst: Path) -> None:
+    atomic_write_bytes(dst, src.read_bytes())
+
+
+def close_memmap(mm: np.memmap | None) -> None:
+    if mm is not None:
+        try:
+            if getattr(mm, "_mmap", None) is not None:
+                mm._mmap.close()
+        finally:
+            del mm
+    gc.collect()
+
+
+def build_block_split(n: int, seed: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Partition [0, n) into contiguous subgame-safe blocks for train/val split."""
+    if n < 2:
+        raise ValueError(f"Dataset too small to split (n={n} < 2)")
+    target_block = min(65536, max(4096, n // 128))
+    block_rows = max(1, min(target_block, n // 16 if n >= 32 else max(1, n // 2)))
+    blocks = [(s, min(s + block_rows, n)) for s in range(0, n, block_rows)]
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(len(blocks))
+    val_budget = min(int(n * 0.08), 300_000)
+    val_indices: list[int] = []
+    val_n = 0
+    if len(blocks) > 1:
+        first_idx = int(perm[0])
+        val_indices.append(first_idx)
+        val_n += blocks[first_idx][1] - blocks[first_idx][0]
+        for idx in perm[1:]:
+            b_idx = int(idx)
+            b_len = blocks[b_idx][1] - blocks[b_idx][0]
+            if val_n + b_len <= val_budget and len(val_indices) < len(blocks) - 1:
+                val_indices.append(b_idx)
+                val_n += b_len
+
+    val_set = set(val_indices)
+    val_blocks = [blocks[i] for i in range(len(blocks)) if i in val_set]
+    train_blocks = [blocks[i] for i in range(len(blocks)) if i not in val_set]
+    return train_blocks, val_blocks
 
 
 def round_list(arr: np.ndarray, decimals: int = 5) -> list[float]:
@@ -162,20 +278,40 @@ def round_list(arr: np.ndarray, decimals: int = 5) -> list[float]:
 def load_status(status_path: Path) -> dict[str, Any]:
     if status_path.exists():
         return json.loads(status_path.read_text(encoding="utf-8"))
-    return {"completed": {}, "metrics": {}}
+    return {"completed_evals": {}, "decisions": {}, "metrics": {}, "psro_completed": {}}
 
 
 def save_status(status_path: Path, status: dict[str, Any]) -> None:
-    status_path.parent.mkdir(parents=True, exist_ok=True)
-    status_path.write_text(json.dumps(status, indent=2), encoding="utf-8")
+    atomic_write_text(status_path, json.dumps(status, indent=2))
 
 
 def ensure_native_addon(repo_dir: Path) -> None:
-    addon_out = repo_dir / "server" / "bot" / "native" / "dcfr_addon.node"
-    addon_src = repo_dir / "server" / "bot" / "native" / "dcfr_addon.cc"
-    if sys.platform != "linux":
-        print("Non-Linux OS detected; keeping existing dcfr_addon.node")
+    native_dir = repo_dir / "server" / "bot" / "native"
+    addon_src = native_dir / "dcfr_addon.cc"
+
+    if sys.platform == "win32":
+        import platform
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+        win_addon = native_dir / f"dcfr_addon.win32-{arch}.node"
+        if win_addon.exists():
+            return
+        print(f"Building Windows native C++ DCFR addon -> {win_addon.name} ...")
+        run_cmd(
+            ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(repo_dir / "scripts" / "build_native.ps1")],
+            cwd=repo_dir,
+        )
+        if not win_addon.exists():
+            raise RuntimeError(f"Expected Windows native addon not produced at {win_addon}")
         return
+
+    if sys.platform != "linux":
+        print(f"Unsupported OS ({sys.platform}) for native addon build; keeping existing dcfr_addon.node")
+        return
+
+    import platform
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    addon_arch_out = native_dir / f"dcfr_addon.linux-{arch}.node"
+    addon_out = native_dir / "dcfr_addon.node"
 
     node_inc = subprocess.check_output(
         [
@@ -207,10 +343,11 @@ def ensure_native_addon(repo_dir: Path) -> None:
             f"-I{node_inc}",
             str(addon_src),
             "-o",
-            str(addon_out),
+            str(addon_arch_out),
         ],
         cwd=repo_dir,
     )
+    shutil.copy2(addon_arch_out, addon_out)
 
 
 class ValueMLP(nn.Module):
@@ -284,59 +421,81 @@ def train_value_net(
     seed: int = 211,
 ) -> dict[str, float]:
     assert h1 <= 64 and h2 <= 64, "FlatValueNet C++ stack buffers require h1 <= 64 and h2 <= 64"
-    raw = np.fromfile(bin_path, dtype=np.float32)
     cols = 18
-    n = raw.size // cols
-    arr = raw[: n * cols].reshape(n, cols)
+    n = bin_path.stat().st_size // (cols * 4)
+    if n < 2:
+        raise ValueError(f"ValueNet dataset too small: {bin_path} (n={n})")
 
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n)
-    val_n = max(1, int(n * 0.1))
-    val_idx = perm[:val_n]
-    tr_idx = perm[val_n:]
+    mm: np.memmap | None = None
+    try:
+        mm = np.memmap(bin_path, dtype=np.float32, mode="r", shape=(n, cols))
+        train_blocks, val_blocks = build_block_split(n, seed)
 
-    x_tr = torch.from_numpy(arr[tr_idx, :16].copy())
-    y_tr = torch.from_numpy(arr[tr_idx, 16].copy())
-    w_tr = torch.from_numpy(arr[tr_idx, 17].copy())
+        x_val = torch.from_numpy(np.concatenate([np.array(mm[s:e, :16], copy=True) for s, e in val_blocks], axis=0)).to(device)
+        y_val = torch.from_numpy(np.concatenate([np.array(mm[s:e, 16], copy=True) for s, e in val_blocks], axis=0)).to(device)
+        w_val = torch.from_numpy(np.concatenate([np.array(mm[s:e, 17], copy=True) for s, e in val_blocks], axis=0)).to(device)
 
-    x_val = torch.from_numpy(arr[val_idx, :16].copy()).to(device)
-    y_val = torch.from_numpy(arr[val_idx, 16].copy()).to(device)
-    w_val = torch.from_numpy(arr[val_idx, 17].copy()).to(device)
+        rng = np.random.default_rng(seed)
+        torch.manual_seed(seed)
+        model = ValueMLP(16, h1, h2).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
 
-    loader = DataLoader(TensorDataset(x_tr, y_tr, w_tr), batch_size=batch_size, shuffle=True)
+        base_mae = float((w_val * torch.abs(y_val)).sum() / torch.clamp(w_val.sum(), min=1e-6))
+        best_mae = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
+        max_chunk_rows = 1_500_000
 
-    torch.manual_seed(seed)
-    model = ValueMLP(16, h1, h2).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
+        for ep in range(1, epochs + 1):
+            model.train()
+            block_perm = rng.permutation(len(train_blocks))
+            chunk_blocks: list[tuple[int, int]] = []
+            chunk_rows = 0
 
-    base_mae = float((w_val * torch.abs(y_val)).sum() / torch.clamp(w_val.sum(), min=1e-6))
-    best_mae = float("inf")
-    best_state: dict[str, torch.Tensor] | None = None
+            def run_super_chunk(c_blocks: list[tuple[int, int]]) -> None:
+                if not c_blocks:
+                    return
+                x_c = torch.from_numpy(np.concatenate([np.array(mm[s:e, :16], copy=True) for s, e in c_blocks], axis=0))
+                y_c = torch.from_numpy(np.concatenate([np.array(mm[s:e, 16], copy=True) for s, e in c_blocks], axis=0))
+                w_c = torch.from_numpy(np.concatenate([np.array(mm[s:e, 17], copy=True) for s, e in c_blocks], axis=0))
+                c_perm = torch.randperm(x_c.shape[0])
+                for start in range(0, x_c.shape[0], batch_size):
+                    idx = c_perm[start : start + batch_size]
+                    xb = x_c[idx].to(device, non_blocking=True)
+                    yb = y_c[idx].to(device, non_blocking=True)
+                    wb = w_c[idx].to(device, non_blocking=True)
+                    pred = model(xb)
+                    loss_vec = F.smooth_l1_loss(pred, yb, beta=0.18, reduction="none")
+                    loss = (loss_vec * wb).sum() / torch.clamp(wb.sum(), min=1e-6)
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                del x_c, y_c, w_c, c_perm
+                gc.collect()
 
-    for ep in range(1, epochs + 1):
-        model.train()
-        for xb, yb, wb in loader:
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
-            wb = wb.to(device, non_blocking=True)
-            pred = model(xb)
-            loss_vec = F.smooth_l1_loss(pred, yb, beta=0.18, reduction="none")
-            loss = (loss_vec * wb).sum() / torch.clamp(wb.sum(), min=1e-6)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-        sched.step()
+            for b_idx in block_perm:
+                blk = train_blocks[int(b_idx)]
+                b_len = blk[1] - blk[0]
+                if chunk_blocks and chunk_rows + b_len > max_chunk_rows:
+                    run_super_chunk(chunk_blocks)
+                    chunk_blocks = []
+                    chunk_rows = 0
+                chunk_blocks.append(blk)
+                chunk_rows += b_len
+            run_super_chunk(chunk_blocks)
+            sched.step()
 
-        model.eval()
-        with torch.no_grad():
-            vpred = torch.clamp(model(x_val), -0.85, 0.85)
-            vmae = float((w_val * torch.abs(vpred - y_val)).sum() / torch.clamp(w_val.sum(), min=1e-6))
-        if vmae < best_mae:
-            best_mae = vmae
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        if ep == 1 or ep % 5 == 0 or ep == epochs:
-            print(f"  epoch {ep:02d}/{epochs} | val_mae={vmae:.5f} pot (baseline={base_mae:.5f})")
+            model.eval()
+            with torch.no_grad():
+                vpred = torch.clamp(model(x_val), -0.85, 0.85)
+                vmae = float((w_val * torch.abs(vpred - y_val)).sum() / torch.clamp(w_val.sum(), min=1e-6))
+            if vmae < best_mae:
+                best_mae = vmae
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if ep == 1 or ep % 5 == 0 or ep == epochs:
+                print(f"  epoch {ep:02d}/{epochs} | val_mae={vmae:.5f} pot (baseline={base_mae:.5f})")
+    finally:
+        close_memmap(mm)
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -360,8 +519,7 @@ def train_value_net(
             "baselineShowdownMaePot": round(base_mae, 5),
         },
     }
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(payload), encoding="utf-8")
+    atomic_write_text(out_json, json.dumps(payload))
     print(f"Exported ValueNet ({h1}->{h2}) -> {out_json} | best val MAE={best_mae:.5f}")
     return {"samples": float(n), "valMaePot": best_mae, "baselineMaePot": base_mae}
 
@@ -390,59 +548,84 @@ def train_range_model(
     lr: float = 3.5e-3,
     seed: int = 77,
 ) -> dict[str, float]:
-    raw = np.fromfile(bin_path, dtype=np.float32)
     cols = 19
-    n = raw.size // cols
-    arr = raw[: n * cols].reshape(n, cols)
+    n = bin_path.stat().st_size // (cols * 4)
+    if n < 2:
+        raise ValueError(f"Range dataset too small: {bin_path} (n={n})")
 
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(n)
-    val_n = max(1, int(n * 0.1))
-    val_idx = perm[:val_n]
-    tr_idx = perm[val_n:]
+    mm: np.memmap | None = None
+    try:
+        mm = np.memmap(bin_path, dtype=np.float32, mode="r", shape=(n, cols))
+        train_blocks, val_blocks = build_block_split(n, seed)
 
-    x_tr = torch.from_numpy(arr[tr_idx, :18].copy())
-    y_tr = torch.from_numpy(arr[tr_idx, 18].astype(np.int64))
-    x_val = torch.from_numpy(arr[val_idx, :18].copy()).to(device)
-    y_val = torch.from_numpy(arr[val_idx, 18].astype(np.int64)).to(device)
+        x_val = torch.from_numpy(np.concatenate([np.array(mm[s:e, :18], copy=True) for s, e in val_blocks], axis=0)).to(device)
+        y_val = torch.from_numpy(np.concatenate([np.array(mm[s:e, 18], copy=True).astype(np.int64) for s, e in val_blocks], axis=0)).to(device)
 
-    counts = np.bincount(y_tr.numpy(), minlength=5).astype(np.float64)
-    inv_sqrt = np.sqrt(counts.sum() / np.maximum(1.0, counts))
-    inv_sqrt = np.clip(inv_sqrt / inv_sqrt.mean(), 0.5, 2.5)
-    cls_weights = torch.tensor(inv_sqrt, dtype=torch.float32, device=device)
+        counts = np.zeros(5, dtype=np.float64)
+        for s, e in train_blocks:
+            counts += np.bincount(mm[s:e, 18].astype(np.int64), minlength=5)
+        inv_sqrt = np.sqrt(counts.sum() / np.maximum(1.0, counts))
+        inv_sqrt = np.clip(inv_sqrt / inv_sqrt.mean(), 0.5, 2.5)
+        cls_weights = torch.tensor(inv_sqrt, dtype=torch.float32, device=device)
 
-    loader = DataLoader(TensorDataset(x_tr, y_tr), batch_size=batch_size, shuffle=True)
+        rng = np.random.default_rng(seed)
+        torch.manual_seed(seed)
+        model = RangeMLP(18, h1, h2, 5).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
 
-    torch.manual_seed(seed)
-    model = RangeMLP(18, h1, h2, 5).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.08)
+        best_ce = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
+        max_chunk_rows = 1_500_000
 
-    best_ce = float("inf")
-    best_state: dict[str, torch.Tensor] | None = None
+        for ep in range(1, epochs + 1):
+            model.train()
+            block_perm = rng.permutation(len(train_blocks))
+            chunk_blocks: list[tuple[int, int]] = []
+            chunk_rows = 0
 
-    for ep in range(1, epochs + 1):
-        model.train()
-        for xb, yb in loader:
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
-            logits = model(xb)
-            loss = F.cross_entropy(logits, yb, weight=cls_weights, label_smoothing=0.015)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-        sched.step()
+            def run_super_chunk(c_blocks: list[tuple[int, int]]) -> None:
+                if not c_blocks:
+                    return
+                x_c = torch.from_numpy(np.concatenate([np.array(mm[s:e, :18], copy=True) for s, e in c_blocks], axis=0))
+                y_c = torch.from_numpy(np.concatenate([np.array(mm[s:e, 18], copy=True).astype(np.int64) for s, e in c_blocks], axis=0))
+                c_perm = torch.randperm(x_c.shape[0])
+                for start in range(0, x_c.shape[0], batch_size):
+                    idx = c_perm[start : start + batch_size]
+                    xb = x_c[idx].to(device, non_blocking=True)
+                    yb = y_c[idx].to(device, non_blocking=True)
+                    logits = model(xb)
+                    loss = F.cross_entropy(logits, yb, weight=cls_weights, label_smoothing=0.015)
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                del x_c, y_c, c_perm
+                gc.collect()
 
-        model.eval()
-        with torch.no_grad():
-            vlogits = model(x_val)
-            vce = float(F.cross_entropy(vlogits, y_val))
-            vacc = float((vlogits.argmax(dim=-1) == y_val).float().mean())
-        if vce < best_ce:
-            best_ce = vce
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        if ep == 1 or ep % 5 == 0 or ep == epochs:
-            print(f"  epoch {ep:02d}/{epochs} | val_CE={vce:.4f} | val_acc={vacc * 100:.2f}%")
+            for b_idx in block_perm:
+                blk = train_blocks[int(b_idx)]
+                b_len = blk[1] - blk[0]
+                if chunk_blocks and chunk_rows + b_len > max_chunk_rows:
+                    run_super_chunk(chunk_blocks)
+                    chunk_blocks = []
+                    chunk_rows = 0
+                chunk_blocks.append(blk)
+                chunk_rows += b_len
+            run_super_chunk(chunk_blocks)
+            sched.step()
+
+            model.eval()
+            with torch.no_grad():
+                vlogits = model(x_val)
+                vce = float(F.cross_entropy(vlogits, y_val))
+                vacc = float((vlogits.argmax(dim=-1) == y_val).float().mean())
+            if vce < best_ce:
+                best_ce = vce
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if ep == 1 or ep % 5 == 0 or ep == epochs:
+                print(f"  epoch {ep:02d}/{epochs} | val_CE={vce:.4f} | val_acc={vacc * 100:.2f}%")
+    finally:
+        close_memmap(mm)
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -485,8 +668,7 @@ def train_range_model(
             "temperature": round(best_temp, 4),
         },
     }
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(payload), encoding="utf-8")
+    atomic_write_text(out_json, json.dumps(payload))
     print(
         f"Exported RangeModel -> {out_json} | CE={best_nll:.4f} | acc={val_acc * 100:.2f}% | ECE={val_ece:.4f} | T={best_temp:.3f}"
     )
@@ -582,24 +764,45 @@ def train_psro_single_q(
     return weights, last_loss
 
 
+def load_psro_bin_slice(bin_path: Path, cols: int = 84, max_tail: int | None = None) -> tuple[np.ndarray, int]:
+    fn = bin_path.stat().st_size // (cols * 4)
+    if fn <= 0:
+        return np.empty((0, cols), dtype=np.float32), 0
+    mm: np.memmap | None = None
+    try:
+        mm = np.memmap(bin_path, dtype=np.float32, mode="r", shape=(fn, cols))
+        if max_tail is not None and max_tail < fn:
+            arr = np.array(mm[-max_tail:], copy=True)
+        else:
+            arr = np.array(mm, copy=True)
+        return arr, fn
+    finally:
+        close_memmap(mm)
+
+
 def run_psro_pipeline(
     repo_dir: Path,
-    work_dir: Path,
+    run_dir: Path,
     cand_dir: Path,
     cfg: dict[str, Any],
     workers: int,
     device: torch.device,
     seed: int,
+    psro_target: str = "6max",
     resume: bool = False,
+    keep_data: bool = False,
+    start_time: float | None = None,
+    max_runtime_min: float = 0.0,
 ) -> dict[str, Any]:
-    psro_dir = work_dir / "psro"
+    psro_dir = run_dir / f"psro_{psro_target}"
+    if not resume:
+        shutil.rmtree(psro_dir, ignore_errors=True)
     psro_dir.mkdir(parents=True, exist_ok=True)
     candidates_file = psro_dir / "candidates.json"
     oracles_file = psro_dir / "oracles.json"
     cur_portfolio_file = psro_dir / "current_portfolio.json"
-    preflop_path = cand_dir / "preflop_mccfr.json"
-    if not preflop_path.exists():
-        preflop_path = repo_dir / "checkpoints" / "preflop_mccfr.json"
+    psro_state_file = psro_dir / "psro_state.json"
+    preflop_path = repo_dir / "checkpoints" / "preflop_mccfr.json"
 
     candidates: list[dict[str, Any]] = []
     oracles: list[dict[str, Any]] = []
@@ -609,23 +812,85 @@ def run_psro_pipeline(
     h1, h2 = 128, 64
     cols = 84
 
+    expected_psro_cfg = {
+        "psro_target": psro_target,
+        "psro_gens": gens,
+        "psro_hands_per_gen": int(cfg["psro_hands_per_gen"]),
+        "psro_eval_hands": int(cfg["psro_eval_hands"]),
+        "psro_epochs": int(cfg["psro_epochs"]),
+        "seed": int(seed),
+    }
+
+    def run_psro_eval_step(eval_gen: int) -> None:
+        eval_hands = (
+            int(cfg["psro_eval_hands"])
+            if eval_gen >= gens
+            else max(600, int(cfg["psro_eval_hands"] * 0.6))
+        )
+        eval_cmd = [
+            "npx",
+            "tsx",
+            "server/bot/colabDataGen.ts",
+            "--task",
+            "psro-eval",
+            "--psro-target",
+            psro_target,
+            "--candidates",
+            str(candidates_file),
+            "--hands",
+            str(eval_hands),
+            "--states",
+            str(total_states),
+            "--seed",
+            str(seed + eval_gen * 13),
+            "--out",
+            str(cur_portfolio_file),
+        ]
+        if oracles_file.exists():
+            eval_cmd += ["--oracles", str(oracles_file)]
+        run_cmd(eval_cmd, cwd=repo_dir)
+        atomic_write_text(
+            psro_state_file,
+            json.dumps({**expected_psro_cfg, "completed_eval_gen": eval_gen}, indent=2),
+        )
+
     start_gen = 1
     if resume and candidates_file.exists():
+        completed_eval_gen = 0
+        if psro_state_file.exists():
+            saved_state = json.loads(psro_state_file.read_text(encoding="utf-8"))
+            for k, v in expected_psro_cfg.items():
+                if saved_state.get(k) != v:
+                    raise ValueError(
+                        f"PSRO resume config mismatch for '{k}': saved={saved_state.get(k)!r} != active={v!r}"
+                    )
+            completed_eval_gen = int(saved_state.get("completed_eval_gen", 0))
         candidates = json.loads(candidates_file.read_text(encoding="utf-8"))
         if oracles_file.exists():
             oracles = json.loads(oracles_file.read_text(encoding="utf-8"))
         for g in range(1, len(candidates) + 1):
             g_bin = psro_dir / f"psro_gen{g}.bin"
             if g_bin.exists():
-                raw = np.fromfile(g_bin, dtype=np.float32)
-                fn = raw.size // cols
-                fr = raw[: fn * cols].reshape(fn, cols)
+                fr, fn = load_psro_bin_slice(g_bin, cols)
                 total_states += fn
                 replay = fr if replay is None else np.concatenate([replay[-min(len(replay), int(fn * 0.35)):], fr], axis=0)
-        start_gen = len(candidates) + 1
-        print(f"Resuming PSRO from generation {start_gen}/{gens} (loaded {len(candidates)} candidates)")
+        n_cands = len(candidates)
+        cur_port_gens = 0
+        if cur_portfolio_file.exists():
+            try:
+                cur_port_gens = int(
+                    json.loads(cur_portfolio_file.read_text(encoding="utf-8")).get("meta", {}).get("generations", 0)
+                )
+            except Exception:
+                cur_port_gens = 0
+        if n_cands > 0 and (completed_eval_gen < n_cands or cur_port_gens < n_cands):
+            print(f"Resuming incomplete psro-eval for {n_cands} candidates...")
+            run_psro_eval_step(n_cands)
+        start_gen = n_cands + 1
+        print(f"Resuming PSRO ({psro_target}) from generation {start_gen}/{gens} (loaded {n_cands} candidates)")
 
     for gen in range(start_gen, gens + 1):
+        check_runtime_budget(start_time, max_runtime_min)
         t0 = time.time()
         if gen >= 2 and cur_portfolio_file.exists():
             oracle_out = psro_dir / f"oracle_gen{gen}.json"
@@ -637,6 +902,8 @@ def run_psro_pipeline(
                         "server/bot/colabDataGen.ts",
                         "--task",
                         "psro-oracle",
+                        "--psro-target",
+                        psro_target,
                         "--portfolio",
                         str(cur_portfolio_file),
                         "--hands",
@@ -651,7 +918,7 @@ def run_psro_pipeline(
             oracles.append(json.loads(oracle_out.read_text(encoding="utf-8")))
             if len(oracles) > 5:
                 oracles.pop(0)
-            oracles_file.write_text(json.dumps(oracles), encoding="utf-8")
+            atomic_write_text(oracles_file, json.dumps(oracles))
 
         gen_bin = psro_dir / f"psro_gen{gen}.bin"
         if not (resume and gen_bin.exists() and (psro_dir / f"psro_gen{gen}.bin.meta.json").exists()):
@@ -661,6 +928,8 @@ def run_psro_pipeline(
                 "server/bot/colabDataGen.ts",
                 "--task",
                 "psro-collect",
+                "--psro-target",
+                psro_target,
                 "--gen",
                 str(gen),
                 "--hands",
@@ -680,9 +949,7 @@ def run_psro_pipeline(
                 collect_cmd += ["--oracles", str(oracles_file)]
             run_cmd(collect_cmd, cwd=repo_dir)
 
-        raw = np.fromfile(gen_bin, dtype=np.float32)
-        fresh_n = raw.size // cols
-        fresh = raw[: fresh_n * cols].reshape(fresh_n, cols)
+        fresh, fresh_n = load_psro_bin_slice(gen_bin, cols)
         total_states += fresh_n
 
         if replay is None:
@@ -693,11 +960,12 @@ def run_psro_pipeline(
 
         split_a = replay[0::2]
         split_b = replay[1::2]
+        kl_weight = max(0.08, 0.25 - 0.04 * (gen - 1))
         net_a, loss_a = train_psro_single_q(
-            split_a, h1, h2, int(cfg["psro_epochs"]), device, seed + gen * 31
+            split_a, h1, h2, int(cfg["psro_epochs"]), device, seed + gen * 31, kl_weight=kl_weight
         )
         net_b, loss_b = train_psro_single_q(
-            split_b, h1, h2, int(cfg["psro_epochs"]), device, seed + 700 + gen * 37
+            split_b, h1, h2, int(cfg["psro_epochs"]), device, seed + 700 + gen * 37, kl_weight=kl_weight
         )
         twin = {
             "version": 3,
@@ -709,297 +977,534 @@ def run_psro_pipeline(
             "netB": net_b,
         }
         candidates.append(twin)
-        candidates_file.write_text(json.dumps(candidates), encoding="utf-8")
-
-        eval_cmd = [
-            "npx",
-            "tsx",
-            "server/bot/colabDataGen.ts",
-            "--task",
-            "psro-eval",
-            "--candidates",
-            str(candidates_file),
-            "--hands",
-            str(cfg["psro_eval_hands"]),
-            "--states",
-            str(total_states),
-            "--seed",
-            str(seed + gen * 13),
-            "--out",
-            str(cur_portfolio_file),
-        ]
-        if oracles_file.exists():
-            eval_cmd += ["--oracles", str(oracles_file)]
-        run_cmd(eval_cmd, cwd=repo_dir)
+        atomic_write_text(candidates_file, json.dumps(candidates))
+        run_psro_eval_step(gen)
 
         dt = time.time() - t0
         print(
-            f"[PSRO Gen {gen}/{gens}] fresh={fresh_n} replay={len(replay)} "
+            f"[PSRO-{psro_target} Gen {gen}/{gens}] fresh={fresh_n} replay={len(replay)} "
             f"loss={0.5 * (loss_a + loss_b):.4f} elapsed={dt:.1f}s"
         )
 
-    out_policy = cand_dir / "neural_policy.json"
-    shutil.copy2(cur_portfolio_file, out_policy)
+    out_name = "neural_policy_hu.json" if psro_target == "hu" else "neural_policy.json"
+    out_policy = cand_dir / out_name
+    atomic_copy_json(cur_portfolio_file, out_policy)
+    if not keep_data:
+        for b in psro_dir.glob("psro_gen*.bin"):
+            b.unlink(missing_ok=True)
+        for m in psro_dir.glob("psro_gen*.bin.meta.json"):
+            m.unlink(missing_ok=True)
     final_meta = json.loads(out_policy.read_text(encoding="utf-8")).get("meta", {})
-    print(f"Saved final PSRO portfolio -> {out_policy}: {final_meta}")
+    print(f"Saved final PSRO-{psro_target} portfolio -> {out_policy}: {final_meta}")
     return final_meta
 
 
-def backup_and_stage_checkpoints(repo_dir: Path, backup_dir: Path, cand_dir: Path) -> None:
+def check_offline_requirement(stage_key: str, candidate_path: Path, prod_dir: Path) -> tuple[bool, str]:
+    cand = json.loads(candidate_path.read_text(encoding="utf-8"))
+    meta = cand.get("meta", {})
+    base_path = prod_dir / candidate_path.name
+    base_meta = json.loads(base_path.read_text(encoding="utf-8")).get("meta", {}) if base_path.exists() else {}
+
+    if stage_key == "preflop":
+        spots = int(meta.get("spotCount", 0))
+        iters = int(meta.get("iterations", 0))
+        ok = spots >= 65 and iters >= 5000 and len(cand.get("spots", {})) >= 65
+        return ok, f"spotCount={spots} (>=65), iterations={iters} (>=5000)"
+    if stage_key == "river":
+        mae = float(meta.get("valMaePot", 1.0))
+        base_mae = float(base_meta.get("valMaePot", 0.03479))
+        ok = mae < base_mae and mae < 0.025
+        return ok, f"valMaePot={mae:.5f} (<{base_mae:.5f} and <0.025)"
+    if stage_key == "turn":
+        mae = float(meta.get("valMaePot", 1.0))
+        base_mae = float(base_meta.get("valMaePot", 0.15559))
+        ok = mae < base_mae and mae < 0.120
+        return ok, f"valMaePot={mae:.5f} (<{base_mae:.5f} and <0.120)"
+    if stage_key == "range":
+        ce = float(meta.get("valCrossEntropy", 99.0))
+        ece = float(meta.get("valEce", 1.0))
+        base_ce = float(base_meta.get("valCrossEntropy", 0.64596))
+        ok = ce < base_ce and ece < 0.020
+        return ok, f"valCE={ce:.5f} (<{base_ce:.5f}), valEce={ece:.5f} (<0.020)"
+    if stage_key in ("psro_6max", "psro_hu"):
+        psize = int(meta.get("portfolioSize", len(cand.get("policies", []))))
+        ok = psize >= 1
+        return ok, f"portfolioSize={psize} (>=1)"
+    return False, f"unknown stage_key={stage_key}"
+
+
+def evaluate_and_promote_stage(
+    stage_key: str,
+    artifact_name: str,
+    gate_mode: str,
+    repo_dir: Path,
+    work_dir: Path,
+    run_dir: Path,
+    cand_dir: Path,
+    cfg: dict[str, Any],
+    run_state: dict[str, Any],
+    run_state_path: Path,
+    args: argparse.Namespace,
+    bin_paths: list[Path] | None = None,
+) -> str:
     prod_dir = repo_dir / "checkpoints"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    cand_file = cand_dir / artifact_name
+    eval_dir = work_dir / f"eval_stage_{stage_key}"
+    shutil.rmtree(eval_dir, ignore_errors=True)
+    eval_dir.mkdir(parents=True, exist_ok=True)
     for f in prod_dir.glob("*.json"):
-        dst = backup_dir / f.name
-        if not dst.exists():
-            shutil.copy2(f, dst)
-    for f in cand_dir.glob("*.json"):
-        shutil.copy2(f, prod_dir / f.name)
+        shutil.copy2(f, eval_dir / f.name)
+    shutil.copy2(cand_file, eval_dir / artifact_name)
+
+    offline_ok, offline_detail = check_offline_requirement(stage_key, cand_file, prod_dir)
+    stage_gates_json = eval_dir / "stage_gates.json"
+    tests_ok = False
+    gates_ok = False
+    cand_meta = json.loads(cand_file.read_text(encoding="utf-8")).get("meta", {})
+
+    if offline_ok:
+        iso_env = {"POKER_CHECKPOINT_DIR": str(eval_dir)}
+        t_res = run_cmd(["npm", "test"], cwd=repo_dir, check=False, env=iso_env)
+        l_res = run_cmd(["npm", "run", "lint"], cwd=repo_dir, check=False, env=iso_env)
+        b_res = run_cmd(["npm", "run", "build"], cwd=repo_dir, check=False, env=iso_env)
+        tests_ok = (t_res.returncode == 0) and (l_res.returncode == 0) and (b_res.returncode == 0)
+
+        if tests_ok:
+            gate_cmd = [
+                "npx",
+                "tsx",
+                "server/bot/colabGates.ts",
+                "--candidate",
+                str(eval_dir),
+                "--baseline",
+                str(prod_dir),
+                "--mode",
+                gate_mode,
+                "--hu-hands",
+                str(cfg["gate_hu_hands"]),
+                "--arena-hands",
+                str(cfg["gate_arena_hands"]),
+                "--adv-hands",
+                str(cfg["gate_adv_hands"]),
+                "--sweep-hands",
+                str(cfg["gate_sweep_hands"]),
+                "--calibrate-latency",
+                "--out-json",
+                str(stage_gates_json),
+            ]
+            if stage_key == "turn" and float(cand_meta.get("valMaePot", 1.0)) < 0.070:
+                gate_cmd.append("--flop-sweep")
+                if args.apply_flop_winner:
+                    gate_cmd.append("--apply-flop-winner")
+            if args.apply_latency_winner:
+                gate_cmd.append("--apply-latency-winner")
+            g_res = run_cmd(gate_cmd, cwd=repo_dir, check=False, env={"POKER_CHECKPOINT_DIR": None})
+            gates_ok = g_res.returncode == 0
+
+    if args.no_promote:
+        decision = "NO_PROMOTE"
+        dst_dir = run_dir / "no_promote" / stage_key
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(cand_file), str(dst_dir / artifact_name))
+        if stage_gates_json.exists():
+            shutil.move(str(stage_gates_json), str(dst_dir / "stage_gates.json"))
+    elif offline_ok and tests_ok and gates_ok:
+        decision = "PROMOTED"
+        backup_dir = run_dir / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        prod_target = prod_dir / artifact_name
+        if prod_target.exists() and not (backup_dir / artifact_name).exists():
+            shutil.copy2(prod_target, backup_dir / artifact_name)
+        atomic_copy_json(cand_file, prod_target)
+        cand_file.unlink(missing_ok=True)
+        if stage_gates_json.exists():
+            promoted_dir = run_dir / "promoted" / stage_key
+            promoted_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stage_gates_json), str(promoted_dir / "stage_gates.json"))
+    else:
+        decision = "REJECTED"
+        dst_dir = run_dir / "rejected" / stage_key
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(cand_file), str(dst_dir / artifact_name))
+        if stage_gates_json.exists():
+            shutil.move(str(stage_gates_json), str(dst_dir / "stage_gates.json"))
+
+    if bin_paths and not args.keep_data:
+        for bp in bin_paths:
+            bp.unlink(missing_ok=True)
+            meta_bp = bp.parent / f"{bp.name}.meta.json"
+            meta_bp.unlink(missing_ok=True)
+
+    run_state["completed_evals"][stage_key] = True
+    run_state["decisions"][stage_key] = decision
+    run_state["metrics"][stage_key] = {
+        "offlinePassed": offline_ok,
+        "offlineDetail": offline_detail,
+        "testsPassed": tests_ok,
+        "gatesPassed": gates_ok,
+        "meta": cand_meta,
+    }
+    save_status(run_state_path, run_state)
+    print(f"[{stage_key}] Evaluation decision: {decision} ({offline_detail} | tests={tests_ok} | gates={gates_ok})")
+    return decision
 
 
-def restore_checkpoints(repo_dir: Path, backup_dir: Path) -> None:
-    prod_dir = repo_dir / "checkpoints"
-    for f in backup_dir.glob("*.json"):
-        shutil.copy2(f, prod_dir / f.name)
+def write_run_summary(run_dir: Path, run_id: str, run_state: dict[str, Any], status: str) -> None:
+    summary = {
+        "run_id": run_id,
+        "status": status,
+        "finished_at": datetime.now().isoformat(),
+        "decisions": run_state.get("decisions", {}),
+        "metrics": run_state.get("metrics", {}),
+    }
+    atomic_write_text(run_dir / "run_summary.json", json.dumps(summary, indent=2))
+    lines = [
+        f"# Training Run Summary: {run_id}",
+        f"- Status: **{status}**",
+        f"- Finished: {summary['finished_at']}",
+        "",
+        "## Stage Decisions",
+        "| Stage | Decision | Offline | Tests | Gates | Detail |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for st, dec in summary["decisions"].items():
+        m = summary["metrics"].get(st, {})
+        lines.append(
+            f"| {st} | {dec} | {m.get('offlinePassed')} | {m.get('testsPassed')} | {m.get('gatesPassed')} | {m.get('offlineDetail', '')} |"
+        )
+    atomic_write_text(run_dir / "run_summary.md", "\n".join(lines) + "\n")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Poker Arena Google Colab GPU Training Pipeline")
-    parser.add_argument(
-        "--stage",
-        default="all",
-        choices=["all", "preflop", "river", "turn", "range", "psro", "gates"],
-    )
-    parser.add_argument("--scale", default="balanced", choices=["smoke", "balanced", "max"])
+    valid_stages = ["preflop", "river", "turn", "range", "psro", "gates"]
+    parser = argparse.ArgumentParser(description="Poker Arena Training & Selective-Promotion Pipeline")
+    parser.add_argument("--stage", default="all", choices=["all", *valid_stages])
+    parser.add_argument("--stages", default=None, help="Comma-separated stages or 'all'")
+    parser.add_argument("--scale", default="balanced", choices=["smoke", "balanced", "max", "overnight"])
     parser.add_argument("--repo-dir", default=".")
-    parser.add_argument("--work-dir", default="./colab_work")
+    parser.add_argument("--work-dir", default="./.train_work")
     parser.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 2))
+    parser.add_argument("--torch-threads", type=int, default=4)
+    parser.add_argument("--psro-target", default="6max", choices=["6max", "hu", "both"])
+    parser.add_argument("--run-id", default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--keep-data", action="store_true")
+    parser.add_argument("--no-promote", action="store_true")
     parser.add_argument("--apply-flop-winner", action="store_true")
+    parser.add_argument("--apply-latency-winner", action="store_true")
     parser.add_argument("--seed", type=int, default=202608)
+    parser.add_argument("--max-runtime-min", type=float, default=150.0)
     args = parser.parse_args()
+
+    torch.set_num_threads(max(1, args.torch_threads))
+    torch.set_num_interop_threads(1)
+
+    stage_spec = args.stages if args.stages is not None else args.stage
+    if stage_spec == "all":
+        stages = list(valid_stages)
+    else:
+        stages = [s.strip() for s in stage_spec.split(",") if s.strip()]
+        invalid = [s for s in stages if s not in valid_stages]
+        if not stages or invalid:
+            raise ValueError(f"Invalid --stages tokens: {invalid}. Valid: {valid_stages}")
 
     repo_dir = Path(args.repo_dir).resolve()
     work_dir = Path(args.work_dir).resolve()
     data_dir = work_dir / "data"
     cand_dir = work_dir / "candidates"
-    backup_dir = work_dir / "checkpoints_backup"
-    status_path = work_dir / "stage_status.json"
+    active_run_path = work_dir / "active_run.json"
     data_dir.mkdir(parents=True, exist_ok=True)
     cand_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = PRESETS[args.scale]
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device} | Workers: {args.workers} | Scale: {args.scale} | WorkDir: {work_dir}")
+    run_id = args.run_id
+    if args.resume and not run_id and active_run_path.exists():
+        try:
+            run_id = json.loads(active_run_path.read_text(encoding="utf-8")).get("run_id")
+        except Exception:
+            run_id = None
+    if not run_id:
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    ensure_native_addon(repo_dir)
-    status = load_status(status_path)
-    stages = (
-        ["preflop", "river", "turn", "range", "psro", "gates"]
-        if args.stage == "all"
-        else [args.stage]
+    run_dir = work_dir / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_state_path = run_dir / "run_state.json"
+    baseline_snap_dir = run_dir / "baseline_snapshot"
+
+    if args.resume and run_state_path.exists():
+        run_state = load_status(run_state_path)
+    else:
+        run_state = {"completed_evals": {}, "decisions": {}, "metrics": {}, "psro_completed": {}}
+        save_status(run_state_path, run_state)
+
+    if not baseline_snap_dir.exists():
+        baseline_snap_dir.mkdir(parents=True, exist_ok=True)
+        for f in (repo_dir / "checkpoints").glob("*.json"):
+            shutil.copy2(f, baseline_snap_dir / f.name)
+
+    atomic_write_text(
+        active_run_path,
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "running",
+                "scale": args.scale,
+                "psro_target": args.psro_target,
+                "started_at": datetime.now().isoformat(),
+            },
+            indent=2,
+        ),
     )
 
-    for st in stages:
-        if args.resume and st != "gates" and status["completed"].get(st):
-            print(f"\n=== Skipping completed stage '{st}' (--resume) ===")
-            continue
+    cfg = PRESETS[args.scale]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device} | Workers: {args.workers} | Scale: {args.scale} | RunID: {run_id} | WorkDir: {work_dir}")
 
-        if st == "preflop":
-            print("\n=== Stage 1: PreflopTable DCFR+ ===")
-            out_pf = cand_dir / "preflop_mccfr.json"
-            run_cmd(
-                [
-                    "npx",
-                    "tsx",
-                    "server/bot/colabDataGen.ts",
-                    "--task",
-                    "preflop",
-                    "--iters",
-                    str(cfg["preflop_iters"]),
-                    "--rollouts",
-                    str(cfg["preflop_rollouts"]),
-                    "--seed",
-                    str(args.seed),
-                    "--out",
-                    str(out_pf),
-                ],
-                cwd=repo_dir,
-            )
-            status["completed"]["preflop"] = True
-            save_status(status_path, status)
+    ensure_native_addon(repo_dir)
+    final_status = "completed"
+    pipeline_start = time.time()
 
-        elif st == "river":
-            print("\n=== Stage 2: RiverValueNet (C++ DCFR + PyTorch GPU) ===")
-            bin_path = data_dir / "river_data.bin"
-            if not (args.resume and bin_path.exists() and (data_dir / "river_data.bin.meta.json").exists()):
+    try:
+        for st in stages:
+            if args.resume and st not in ("psro", "gates") and run_state["completed_evals"].get(st):
+                print(f"\n=== Skipping completed stage '{st}' (--resume) ===")
+                continue
+            check_runtime_budget(pipeline_start, args.max_runtime_min)
+
+            if st == "preflop":
+                print("\n=== Stage 1: PreflopTable DCFR+ ===")
+                out_pf = cand_dir / "preflop_mccfr.json"
                 run_cmd(
                     [
                         "npx",
                         "tsx",
                         "server/bot/colabDataGen.ts",
                         "--task",
-                        "river",
-                        "--subgames",
-                        str(cfg["river_subgames"]),
+                        "preflop",
                         "--iters",
-                        str(cfg["river_iters"]),
-                        "--workers",
-                        str(args.workers),
+                        str(cfg["preflop_iters"]),
+                        "--rollouts",
+                        str(cfg["preflop_rollouts"]),
                         "--seed",
-                        str(args.seed + 11),
+                        str(args.seed),
                         "--out",
-                        str(bin_path),
+                        str(out_pf),
                     ],
                     cwd=repo_dir,
                 )
-            metrics = train_value_net(
-                bin_path,
-                cand_dir / "river_value_net.json",
-                int(cfg["river_subgames"]),
-                64,
-                32,
-                int(cfg["river_epochs"]),
-                device,
-                seed=args.seed + 101,
-            )
-            status["metrics"]["river"] = metrics
-            status["completed"]["river"] = True
-            save_status(status_path, status)
+                evaluate_and_promote_stage(
+                    "preflop", "preflop_mccfr.json", "artifact",
+                    repo_dir, work_dir, run_dir, cand_dir, cfg, run_state, run_state_path, args,
+                )
 
-        elif st == "turn":
-            print("\n=== Stage 3: TurnValueNet (Recursive C++ Turn DCFR + PyTorch GPU) ===")
-            river_ckpt = cand_dir / "river_value_net.json"
-            if not river_ckpt.exists():
+            elif st == "river":
+                print("\n=== Stage 2: RiverValueNet (16->48->24->1) ===")
+                bin_path = data_dir / "river_data.bin"
+                if not (args.resume and bin_path.exists() and (data_dir / "river_data.bin.meta.json").exists()):
+                    run_cmd(
+                        [
+                            "npx",
+                            "tsx",
+                            "server/bot/colabDataGen.ts",
+                            "--task",
+                            "river",
+                            "--subgames",
+                            str(cfg["river_subgames"]),
+                            "--iters",
+                            str(cfg["river_iters"]),
+                            "--workers",
+                            str(args.workers),
+                            "--seed",
+                            str(args.seed + 11),
+                            "--out",
+                            str(bin_path),
+                        ],
+                        cwd=repo_dir,
+                    )
+                train_value_net(
+                    bin_path,
+                    cand_dir / "river_value_net.json",
+                    int(cfg["river_subgames"]),
+                    48,
+                    24,
+                    int(cfg["river_epochs"]),
+                    device,
+                    seed=args.seed + 101,
+                )
+                evaluate_and_promote_stage(
+                    "river", "river_value_net.json", "artifact",
+                    repo_dir, work_dir, run_dir, cand_dir, cfg, run_state, run_state_path, args,
+                    bin_paths=[bin_path],
+                )
+
+            elif st == "turn":
+                print("\n=== Stage 3: TurnValueNet (16->48->24->1) ===")
                 river_ckpt = repo_dir / "checkpoints" / "river_value_net.json"
-            bin_path = data_dir / "turn_data.bin"
-            if not (args.resume and bin_path.exists() and (data_dir / "turn_data.bin.meta.json").exists()):
-                run_cmd(
-                    [
-                        "npx",
-                        "tsx",
-                        "server/bot/colabDataGen.ts",
-                        "--task",
-                        "turn",
-                        "--subgames",
-                        str(cfg["turn_subgames"]),
-                        "--iters",
-                        str(cfg["turn_iters"]),
-                        "--river-net",
-                        str(river_ckpt),
-                        "--workers",
-                        str(args.workers),
-                        "--seed",
-                        str(args.seed + 22),
-                        "--out",
-                        str(bin_path),
-                    ],
-                    cwd=repo_dir,
+                bin_path = data_dir / "turn_data.bin"
+                if not (args.resume and bin_path.exists() and (data_dir / "turn_data.bin.meta.json").exists()):
+                    run_cmd(
+                        [
+                            "npx",
+                            "tsx",
+                            "server/bot/colabDataGen.ts",
+                            "--task",
+                            "turn",
+                            "--subgames",
+                            str(cfg["turn_subgames"]),
+                            "--iters",
+                            str(cfg["turn_iters"]),
+                            "--river-net",
+                            str(river_ckpt),
+                            "--workers",
+                            str(args.workers),
+                            "--seed",
+                            str(args.seed + 22),
+                            "--out",
+                            str(bin_path),
+                        ],
+                        cwd=repo_dir,
+                    )
+                train_value_net(
+                    bin_path,
+                    cand_dir / "turn_value_net.json",
+                    int(cfg["turn_subgames"]),
+                    48,
+                    24,
+                    int(cfg["turn_epochs"]),
+                    device,
+                    seed=args.seed + 202,
                 )
-            metrics = train_value_net(
-                bin_path,
-                cand_dir / "turn_value_net.json",
-                int(cfg["turn_subgames"]),
-                64,
-                32,
-                int(cfg["turn_epochs"]),
-                device,
-                seed=args.seed + 202,
-            )
-            status["metrics"]["turn"] = metrics
-            status["completed"]["turn"] = True
-            save_status(status_path, status)
+                evaluate_and_promote_stage(
+                    "turn", "turn_value_net.json", "artifact",
+                    repo_dir, work_dir, run_dir, cand_dir, cfg, run_state, run_state_path, args,
+                    bin_paths=[bin_path],
+                )
 
-        elif st == "range":
-            print("\n=== Stage 4: ActionLikelihoodNet (RangeModel + Temperature Calibration) ===")
-            bin_path = data_dir / "range_data.bin"
-            policy_ckpt = cand_dir / "neural_policy.json"
-            if not policy_ckpt.exists():
+            elif st == "range":
+                print("\n=== Stage 4: ActionLikelihoodNet (RangeModel + Temperature Calibration) ===")
+                bin_path = data_dir / "range_data.bin"
                 policy_ckpt = repo_dir / "checkpoints" / "neural_policy.json"
-            if not (args.resume and bin_path.exists() and (data_dir / "range_data.bin.meta.json").exists()):
-                run_cmd(
-                    [
+                if not (args.resume and bin_path.exists() and (data_dir / "range_data.bin.meta.json").exists()):
+                    run_cmd(
+                        [
+                            "npx",
+                            "tsx",
+                            "server/bot/colabDataGen.ts",
+                            "--task",
+                            "range",
+                            "--samples",
+                            str(cfg["range_samples"]),
+                            "--policy",
+                            str(policy_ckpt),
+                            "--workers",
+                            str(args.workers),
+                            "--seed",
+                            str(args.seed + 33),
+                            "--out",
+                            str(bin_path),
+                        ],
+                        cwd=repo_dir,
+                    )
+                train_range_model(
+                    bin_path,
+                    cand_dir / "range_model.json",
+                    64,
+                    32,
+                    int(cfg["range_epochs"]),
+                    device,
+                    seed=args.seed + 303,
+                )
+                evaluate_and_promote_stage(
+                    "range", "range_model.json", "artifact",
+                    repo_dir, work_dir, run_dir, cand_dir, cfg, run_state, run_state_path, args,
+                    bin_paths=[bin_path],
+                )
+
+            elif st == "psro":
+                targets = ["6max", "hu"] if args.psro_target == "both" else [args.psro_target]
+                for pt in targets:
+                    stage_key = f"psro_{pt}"
+                    if args.resume and run_state["completed_evals"].get(stage_key):
+                        print(f"\n=== Skipping completed stage '{stage_key}' (--resume) ===")
+                        continue
+                    print(f"\n=== Stage 5 ({pt}): PSRO Twin-Q Portfolio ===")
+                    run_psro_pipeline(
+                        repo_dir,
+                        run_dir,
+                        cand_dir,
+                        cfg,
+                        args.workers,
+                        device,
+                        args.seed + (44 if pt == "6max" else 144),
+                        psro_target=pt,
+                        resume=args.resume,
+                        keep_data=args.keep_data,
+                        start_time=pipeline_start,
+                        max_runtime_min=args.max_runtime_min,
+                    )
+                    artifact_name = "neural_policy_hu.json" if pt == "hu" else "neural_policy.json"
+                    evaluate_and_promote_stage(
+                        stage_key, artifact_name, pt,
+                        repo_dir, work_dir, run_dir, cand_dir, cfg, run_state, run_state_path, args,
+                    )
+
+            elif st == "gates":
+                print("\n=== Stage 6: Read-Only Verification Gates ===")
+                gate_modes = ["6max", "hu"] if args.psro_target == "both" else [args.psro_target]
+                base_dir = baseline_snap_dir if baseline_snap_dir.exists() else (repo_dir / "checkpoints")
+                for gm in gate_modes:
+                    final_gate_cmd = [
                         "npx",
                         "tsx",
-                        "server/bot/colabDataGen.ts",
-                        "--task",
-                        "range",
-                        "--samples",
-                        str(cfg["range_samples"]),
-                        "--policy",
-                        str(policy_ckpt),
-                        "--workers",
-                        str(args.workers),
-                        "--seed",
-                        str(args.seed + 33),
-                        "--out",
-                        str(bin_path),
-                    ],
-                    cwd=repo_dir,
-                )
-            metrics = train_range_model(
-                bin_path,
-                cand_dir / "range_model.json",
-                64,
-                32,
-                int(cfg["range_epochs"]),
-                device,
-                seed=args.seed + 303,
-            )
-            status["metrics"]["range"] = metrics
-            status["completed"]["range"] = True
-            save_status(status_path, status)
-
-        elif st == "psro":
-            print("\n=== Stage 5: PSRO Twin-Q Portfolio (64 -> 128 -> 64 -> 6) ===")
-            meta = run_psro_pipeline(
-                repo_dir, work_dir, cand_dir, cfg, args.workers, device, args.seed + 44, resume=args.resume
-            )
-            status["metrics"]["psro"] = meta
-            status["completed"]["psro"] = True
-            save_status(status_path, status)
-
-        elif st == "gates":
-            print("\n=== Stage 6: Mandatory Verification & Promotion Gates ===")
-            backup_and_stage_checkpoints(repo_dir, backup_dir, cand_dir)
-            try:
-                run_cmd(["npm", "test"], cwd=repo_dir)
-                run_cmd(["npm", "run", "lint"], cwd=repo_dir)
-                run_cmd(["npm", "run", "build"], cwd=repo_dir)
-
-                turn_mae = status.get("metrics", {}).get("turn", {}).get("valMaePot", 1.0)
-                gate_cmd = [
-                    "npx",
-                    "tsx",
-                    "server/bot/colabGates.ts",
-                    "--candidate",
-                    str(repo_dir / "checkpoints"),
-                    "--baseline",
-                    str(backup_dir),
-                    "--hu-hands",
-                    str(cfg["gate_hu_hands"]),
-                    "--arena-hands",
-                    str(cfg["gate_arena_hands"]),
-                    "--adv-hands",
-                    str(cfg["gate_adv_hands"]),
-                    "--sweep-hands",
-                    str(cfg["gate_sweep_hands"]),
-                    "--out-json",
-                    str(work_dir / "gates_report.json"),
-                ]
-                if turn_mae < 0.070:
-                    print(f"TurnValueNet val MAE {turn_mae:.5f} < 0.070: enabling Flop blend sweep!")
-                    gate_cmd.append("--flop-sweep")
-                    if args.apply_flop_winner:
-                        gate_cmd.append("--apply-flop-winner")
-                run_cmd(gate_cmd, cwd=repo_dir)
-
-                status["completed"]["gates"] = True
-                save_status(status_path, status)
-                print("\nALL PROMOTION GATES PASSED! Updated checkpoints are in checkpoints/.")
-            except Exception:
-                print("\nGate failed — restoring baseline checkpoints from backup!")
-                restore_checkpoints(repo_dir, backup_dir)
-                raise
+                        "server/bot/colabGates.ts",
+                        "--candidate",
+                        str(repo_dir / "checkpoints"),
+                        "--baseline",
+                        str(base_dir),
+                        "--mode",
+                        gm,
+                        "--hu-hands",
+                        str(cfg["gate_hu_hands"]),
+                        "--arena-hands",
+                        str(cfg["gate_arena_hands"]),
+                        "--adv-hands",
+                        str(cfg["gate_adv_hands"]),
+                        "--sweep-hands",
+                        str(cfg["gate_sweep_hands"]),
+                        "--calibrate-latency",
+                        "--out-json",
+                        str(run_dir / f"final_gates_{gm}.json"),
+                    ]
+                    if args.apply_latency_winner:
+                        final_gate_cmd.append("--apply-latency-winner")
+                    g_res = run_cmd(
+                        final_gate_cmd,
+                        cwd=repo_dir,
+                        check=False,
+                        env={"POKER_CHECKPOINT_DIR": None},
+                    )
+                    run_state["decisions"][f"gates_{gm}"] = "PASS" if g_res.returncode == 0 else "FAIL"
+                    save_status(run_state_path, run_state)
+    except RuntimeBudgetExceeded as exc:
+        print(f"\n[Budget Stop] {exc}. Saving state for --resume and exiting 0.")
+        final_status = "budget_stopped"
+    except Exception:
+        final_status = "failed"
+        raise
+    finally:
+        write_run_summary(run_dir, run_id, run_state, final_status)
+        atomic_write_text(
+            active_run_path,
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "status": final_status,
+                    "scale": args.scale,
+                    "psro_target": args.psro_target,
+                    "finished_at": datetime.now().isoformat(),
+                },
+                indent=2,
+            ),
+        )
 
 
 if __name__ == "__main__":

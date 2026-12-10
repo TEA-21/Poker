@@ -12,3 +12,9 @@ frontend/dist/
 .projectmem/watch.pid
 .projectmem/watch.log
 .projectmem/structure.json
+
+.train_work/
+colab_data/
+colab_work/
+server/bot/native/dcfr_addon.win32-*.node
+server/bot/native/dcfr_addon.linux-*.node

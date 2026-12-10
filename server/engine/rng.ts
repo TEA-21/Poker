@@ -49,4 +49,52 @@ export class Rng {
   choice<T>(arr: readonly T[]): T {
     return arr[Math.floor(this.next() * arr.length)];
   }
+
+  reseed(seed: number): void {
+    this.state = (seed >>> 0) || 1;
+  }
+}
+
+export function mixSeed(seed: number, handIdx: number, seatIdx: number): number {
+  let x =
+    (seed >>> 0) ^
+    Math.imul((handIdx + 1) >>> 0, 0x9e3779b1) ^
+    Math.imul((seatIdx + 1) >>> 0, 0x85ebca6b);
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x7feb352d);
+  x ^= x >>> 15;
+  x = Math.imul(x, 0x846ca68b);
+  x ^= x >>> 16;
+  return (x >>> 0) || 1;
+}
+
+export function pairedDiffStats(
+  deltasA: number[],
+  deltasB?: number[]
+): { meanBbPer100: number; seBbPer100: number } {
+  const n = deltasB ? Math.min(deltasA.length, deltasB.length) : deltasA.length;
+  if (n === 0) {
+    return { meanBbPer100: 0, seBbPer100: 0 };
+  }
+  const diffs = new Array<number>(n);
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const d = deltasB ? deltasA[i] - deltasB[i] : deltasA[i];
+    diffs[i] = d;
+    sum += d;
+  }
+  const meanBb = sum / n;
+  if (n < 2) {
+    return { meanBbPer100: meanBb * 100, seBbPer100: 0 };
+  }
+  let varSum = 0;
+  for (let i = 0; i < n; i++) {
+    const dev = diffs[i] - meanBb;
+    varSum += dev * dev;
+  }
+  const sd = Math.sqrt(varSum / (n - 1));
+  return {
+    meanBbPer100: meanBb * 100,
+    seBbPer100: (sd / Math.sqrt(n)) * 100
+  };
 }

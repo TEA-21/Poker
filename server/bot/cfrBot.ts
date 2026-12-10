@@ -58,6 +58,11 @@ export class CFRBot implements BaseBot {
     this.visits = data.version === 4 ? data.visits ?? {} : {};
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.fallback.reseedForHand(seed + 17);
+  }
+
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];

@@ -535,6 +535,7 @@ function runPsroCollectWorker(args: string[], shardIdx: number, totalShards: num
   const cfrPath = getArg(args, "--cfr", "checkpoints/cfr_policy.json");
   const seed = Number(getArg(args, "--seed", "50261")) + shardIdx * 7919;
   const outPath = getArg(args, "--out", "colab_data/psro_gen.bin");
+  const psroTarget = getArg(args, "--psro-target", "6max") === "hu" ? "hu" : "6max";
 
   const targetHands =
     Math.floor(totalHands / totalShards) + (shardIdx < totalHands % totalShards ? 1 : 0);
@@ -558,50 +559,92 @@ function runPsroCollectWorker(args: string[], shardIdx: number, totalShards: num
   const writer = new BinaryRowWriter(outPath, PSRO_ROW_FLOATS);
   const rowBuf = new Float32Array(PSRO_ROW_FLOATS);
 
-  const lineups: string[][] = [
-    ["hero", "cfr", "tag", "lag"],
-    ["hero", "cfr", "tag", "lag"],
-    ["hero", "cfr", "cfr", "tag", "tag", "lag"],
-    ["hero", "cfr", "cfr", "tag", "tag", "lag"],
-    ["hero", "tag", "tag", "cfr", "cfr", "lag"],
-    ["hero", "self", "cfr", "tag", "lag", "trapper"],
-    ["hero", "cfr", "tag", "redline"],
-    ["hero", currentPortfolio ? "self" : "cfr"],
-    ["hero", "tag"],
-    ["hero", "lag"],
-    ["hero", "cfr"],
-    ["hero", "r1"],
-    ["hero", "stealth"],
-    ["hero", "station"],
-    ["hero", "pushfold"],
-    ["hero", "pushfold_tight"],
-    ["hero", "postshove"],
-    ["hero", "statpoison"],
-    ["hero", "oversize6x"],
-    ["hero", "oversize_tight"],
-    ["hero", "polar_press"],
-    ["hero", "fourbet_trap"],
-    ["hero", "small4b_bait"],
-    ["hero", "iso_limp10"],
-    ["hero", currentPortfolio ? "self_iso_limp" : "iso_limp10"],
-    ["hero", currentPortfolio ? "self_small4b_bait" : "small4b_bait"],
-    ["hero", currentPortfolio ? "self_4b_bluff" : "fourbet_trap"],
-    ["hero", currentPortfolio ? "self_4btrap" : "fourbet_trap"],
-    ["hero", currentPortfolio ? "self_combo45" : "statpoison"],
-    ["hero", currentPortfolio ? "self_steal6x" : "oversize6x"],
-    ["hero", currentPortfolio ? "self_steal3x" : "polar_press"],
-    ["hero", oraclePool.length > 0 ? "oracle" : "statpoison"]
-  ];
+  const lineups: string[][] =
+    psroTarget === "6max"
+      ? [
+          ["hero", "cfr", "cfr", "tag", "tag", "lag"],
+          ["hero", "cfr", "tag", "lag", "polar_press", "aggro"],
+          ["hero", "tag", "lag", "redline", "stealth", "trapper"],
+          ["hero", "cfr", "tag", "station", "r1", "aggro"],
+          ["hero", "cfr", "cfr", "polar_press", "fourbet_trap", "lag"],
+          ["hero", currentPortfolio ? "self" : "cfr", "cfr", "tag", "lag", "trapper"],
+          ["hero", currentPortfolio ? "self" : "cfr", "tag", "lag", "polar_press", "aggro"],
+          ["hero", oraclePool.length > 0 ? "oracle" : "polar_press", "cfr", "tag", "lag", "aggro"],
+          ["hero", "cfr", "tag", "lag", "r1", "stealth"],
+          ["hero", "tag", "tag", "cfr", "cfr", "lag"],
+          ["hero", "cfr", "tag", "lag"],
+          ["hero", "tag", "polar_press", "aggro"],
+          ["hero", "cfr", "tag", "redline"],
+          ["hero", currentPortfolio ? "self" : "cfr", "tag", "lag"],
+          ["hero", "cfr", "station", "r1"],
+          ["hero", "cfr", "tag", "pushfold", "station", "fourbet_trap"],
+          ["hero", oraclePool.length > 0 ? "oracle" : "redline", "cfr", "tag", "station", "fourbet_trap"],
+          ["hero", "cfr"],
+          ["hero", "tag"],
+          ["hero", "polar_press"],
+          ["hero", "fourbet_trap"],
+          ["hero", "pushfold"],
+          ["hero", "station"],
+          ["hero", oraclePool.length > 0 ? "oracle" : "polar_press"],
+          ...(gen >= 2 && currentPortfolio ? [["hero", "self"]] : [])
+        ]
+      : [
+          ["hero", "cfr", "tag", "lag"],
+          ["hero", "cfr", "tag", "lag"],
+          ["hero", "cfr", "cfr", "tag", "tag", "lag"],
+          ["hero", "cfr", "cfr", "tag", "tag", "lag"],
+          ["hero", "tag", "tag", "cfr", "cfr", "lag"],
+          ["hero", "self", "cfr", "tag", "lag", "trapper"],
+          ["hero", "cfr", "tag", "redline"],
+          ["hero", currentPortfolio ? "self" : "cfr"],
+          ["hero", "tag"],
+          ["hero", "lag"],
+          ["hero", "cfr"],
+          ["hero", "r1"],
+          ["hero", "stealth"],
+          ["hero", "station"],
+          ["hero", "pushfold"],
+          ["hero", "pushfold_tight"],
+          ["hero", "postshove"],
+          ["hero", "statpoison"],
+          ["hero", "oversize6x"],
+          ["hero", "oversize_tight"],
+          ["hero", "polar_press"],
+          ["hero", "fourbet_trap"],
+          ["hero", "small4b_bait"],
+          ["hero", "iso_limp10"],
+          ["hero", currentPortfolio ? "self_iso_limp" : "iso_limp10"],
+          ["hero", currentPortfolio ? "self_small4b_bait" : "small4b_bait"],
+          ["hero", currentPortfolio ? "self_4b_bluff" : "fourbet_trap"],
+          ["hero", currentPortfolio ? "self_4btrap" : "fourbet_trap"],
+          ["hero", currentPortfolio ? "self_combo45" : "statpoison"],
+          ["hero", currentPortfolio ? "self_steal6x" : "oversize6x"],
+          ["hero", currentPortfolio ? "self_steal3x" : "polar_press"],
+          ["hero", oraclePool.length > 0 ? "oracle" : "statpoison"]
+        ];
 
   const bigBlind = 20;
   const smallBlind = 10;
   const startStack = 2000;
   const rollouts = 14;
-  const handsPerLineup = Math.max(40, Math.floor(targetHands / lineups.length));
+  for (const lineup of lineups) {
+    if (lineup.length < 2 || lineup.length > 6) {
+      throw new Error(`Invalid PSRO lineup size ${lineup.length}: expected 2..6`);
+    }
+  }
+  const multiLineups = lineups.filter((l) => l.length >= 3);
+  const huLineups = lineups.filter((l) => l.length === 2);
+  const multiHandsTotal =
+    multiLineups.length > 0 && huLineups.length > 0 ? Math.round(targetHands * 0.65) : targetHands;
+  const huHandsTotal =
+    multiLineups.length > 0 && huLineups.length > 0 ? targetHands - multiHandsTotal : targetHands;
   const t0 = performance.now();
 
   for (let lIdx = 0; lIdx < lineups.length; lIdx++) {
     const lineup = lineups[lIdx];
+    const groupHands = lineup.length >= 3 ? multiHandsTotal : huHandsTotal;
+    const groupLen = lineup.length >= 3 ? multiLineups.length : huLineups.length;
+    const lineupHands = Math.max(40, Math.floor(groupHands / Math.max(1, groupLen)));
     const table = new PokerTable({
       maxSeats: lineup.length,
       smallBlind,
@@ -622,7 +665,9 @@ function runPsroCollectWorker(args: string[], shardIdx: number, totalShards: num
             0.48,
             4,
             false,
-            false
+            false,
+            0.0,
+            { disableHuPolicy: psroTarget === "6max" }
           );
     const heroCont: BaseBot =
       gen === 1 || !currentPortfolio
@@ -635,7 +680,9 @@ function runPsroCollectWorker(args: string[], shardIdx: number, totalShards: num
             0.48,
             4,
             false,
-            false
+            false,
+            0.0,
+            { disableHuPolicy: psroTarget === "6max" }
           );
 
     const bots: BaseBot[] = lineup.map((k, i) =>
@@ -669,7 +716,7 @@ function runPsroCollectWorker(args: string[], shardIdx: number, totalShards: num
       });
     });
 
-    for (let h = 0; h < handsPerLineup; h++) {
+    for (let h = 0; h < lineupHands; h++) {
       for (const s of table.seats) {
         if (s && (s.stack < bigBlind * 25 || s.stack > startStack * 2.4)) {
           s.stack = startStack;
@@ -881,10 +928,12 @@ function runPsroOracleTask(args: string[]): void {
   const seed = Number(getArg(args, "--seed", "9100"));
   const cfrPath = getArg(args, "--cfr", "checkpoints/cfr_policy.json");
   const outPath = getArg(args, "--out", "colab_data/oracle.json");
+  const psroTarget = getArg(args, "--psro-target", "6max") === "hu" ? "hu" : "6max";
+  const tableSize = psroTarget === "6max" ? 6 : 2;
   const portfolio = loadPortfolioCached(path.resolve(portfolioPath));
   if (!portfolio) throw new Error(`Cannot load portfolio from ${portfolioPath}`);
   const trainer = new TwinNeuralFQITrainer(cfrPath, seed);
-  const oracle = trainer.trainBestResponseOracle(portfolio, hands, 14, seed, 2);
+  const oracle = trainer.trainBestResponseOracle(portfolio, hands, 14, seed, 2, tableSize);
   const dir = path.dirname(outPath);
   if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(oracle.toWeights()));
@@ -899,6 +948,7 @@ function runPsroEvalTask(args: string[]): void {
   const totalStates = Number(getArg(args, "--states", "0"));
   const cfrPath = getArg(args, "--cfr", "checkpoints/cfr_policy.json");
   const outPath = getArg(args, "--out", "checkpoints/neural_policy.json");
+  const psroTarget = getArg(args, "--psro-target", "6max") === "hu" ? "hu" : "6max";
 
   const candWeights = JSON.parse(fs.readFileSync(candidatesPath, "utf-8")) as TwinNeuralWeights[];
   const candidates = candWeights.map((w) => TwinNeuralEnsemble.fromWeights(w));
@@ -910,7 +960,7 @@ function runPsroEvalTask(args: string[]): void {
       : [];
 
   const trainer = new TwinNeuralFQITrainer(cfrPath, seed);
-  const solved = trainer.buildMinimaxPortfolio(candidates, oracles, hands, seed);
+  const solved = trainer.buildMinimaxPortfolio(candidates, oracles, hands, seed, psroTarget);
   const dir = path.dirname(outPath);
   if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
   const payload = solved.portfolio.toWeights({

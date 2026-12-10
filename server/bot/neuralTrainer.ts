@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PokerTable, Street } from "../engine/game";
-import { Rng } from "../engine/rng";
+import { mixSeed, Rng } from "../engine/rng";
 import {
   analyzeDrawAndTexture,
   estimateEquity,
@@ -141,6 +141,10 @@ export class AggroLeagueBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -198,6 +202,10 @@ export class RiverTrapBluffBot implements BaseBot {
 
   constructor(seed: number) {
     this.rng = new Rng(seed);
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
   }
 
   act(table: PokerTable, seatIdx: number): [string, number] {
@@ -289,6 +297,10 @@ export class RedLineManiacBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -353,6 +365,10 @@ export class StealthCheckRaiseBot implements BaseBot {
 
   constructor(seed: number) {
     this.rng = new Rng(seed);
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
   }
 
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
@@ -463,6 +479,10 @@ export class DisciplinedTrapStabBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -565,6 +585,10 @@ export class EquityStationTrapBot implements BaseBot {
 
   constructor(seed: number) {
     this.rng = new Rng(seed);
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
   }
 
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
@@ -679,6 +703,10 @@ export class PostflopOverbetShoverBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -725,6 +753,10 @@ export class StatPoisonOversizeBot implements BaseBot {
   private readonly openThresh: number;
   private readonly shoveThresh: number;
   private readonly threeBetShoveThresh: number;
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
 
   constructor(
     openSizeBb = 5.5,
@@ -844,6 +876,10 @@ export class PolarizedPressureBot implements BaseBot {
     this.rng = new Rng(seed);
   }
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
+
   act(table: PokerTable, seatIdx: number): [string, number] {
     const seat = table.seats[seatIdx];
     if (!seat) return ["fold", 0];
@@ -950,6 +986,11 @@ export class SelfPreOverrideBot implements BaseBot {
   private readonly threeBetShoveThresh: number;
   private readonly rng: Rng;
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.base.reseedForHand(seed + 31);
+  }
+
   constructor(
     source: TwinNeuralEnsemble | NeuralPolicyPortfolio,
     openThresh: number,
@@ -1001,6 +1042,11 @@ export class SelfFourBetTrapBot implements BaseBot {
   private readonly base: NeuralBot;
   private readonly rng: Rng;
   private readonly flopSmallBet: boolean;
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.base.reseedForHand(seed + 31);
+  }
 
   constructor(
     source: TwinNeuralEnsemble | NeuralPolicyPortfolio,
@@ -1064,6 +1110,10 @@ export class StandaloneFourBetFlopSpamBot implements BaseBot {
 
   constructor(seed = 91) {
     this.rng = new Rng(seed);
+  }
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
   }
 
   act(table: PokerTable, seatIdx: number, tracker?: OpponentTracker): [string, number] {
@@ -1168,6 +1218,10 @@ export class Small4BetBaitBot implements BaseBot {
   private readonly fourBetMult: number;
   private readonly isoThreeBet: boolean;
 
+  reseedForHand(seed: number): void {
+    this.base.reseedForHand(seed + 31);
+  }
+
   constructor(
     source: TwinNeuralEnsemble | NeuralPolicyPortfolio,
     openThresh = 0.0,
@@ -1226,6 +1280,10 @@ export class StandaloneSmall4BetBaitBot implements BaseBot {
   private readonly openThresh: number;
   private readonly fourBetThresh: number;
   private readonly fourBetMult: number;
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
 
   constructor(openThresh = 0.0, fourBetThresh = 0.58, fourBetMult = 2.2, seed = 103) {
     this.rng = new Rng(seed);
@@ -1325,6 +1383,11 @@ export class FourBetBluffManiacBot implements BaseBot {
   private readonly base: NeuralBot;
   private readonly rng: Rng;
 
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.base.reseedForHand(seed + 31);
+  }
+
   constructor(
     source: TwinNeuralEnsemble | NeuralPolicyPortfolio,
     rollouts = 20,
@@ -1370,6 +1433,11 @@ export class SelfIsoLimpOversizeBot implements BaseBot {
   private readonly isoMinStr: number;
   private readonly call3BetStr: number;
   private readonly rng: Rng;
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+    this.base.reseedForHand(seed + 31);
+  }
 
   constructor(
     source: TwinNeuralEnsemble | NeuralPolicyPortfolio,
@@ -1424,6 +1492,10 @@ export class StandaloneIsoLimpOversizeBot implements BaseBot {
   private readonly isoSizesBb: number[];
   private readonly isoMinStr: number;
   private readonly rng: Rng;
+
+  reseedForHand(seed: number): void {
+    this.rng.reseed(seed);
+  }
 
   constructor(isoSizesBb: number[] = [8, 10, 12], isoMinStr = 0.0, seed = 127) {
     this.isoSizesBb = isoSizesBb;
@@ -1655,18 +1727,21 @@ export class TwinNeuralFQITrainer {
     handsPerStage: number,
     epochs: number,
     seedOffset: number,
-    stages = 2
+    stages = 2,
+    tableSize = 2
   ): TwinNeuralEnsemble {
     let oracle: TwinNeuralEnsemble | null = null;
     let replay: QSample[] = [];
     const bigBlind = 20;
     const smallBlind = 10;
     const startStack = 2000;
+    const isSixMax = tableSize === 6;
 
     for (let st = 0; st < stages; st++) {
       const fresh: QSample[] = [];
+      const maxSeats = isSixMax ? 6 : 2;
       const table = new PokerTable({
-        maxSeats: 2,
+        maxSeats,
         smallBlind,
         bigBlind,
         startingStack: startStack,
@@ -1676,8 +1751,46 @@ export class TwinNeuralFQITrainer {
       table.seatPlayer("oracle_hero", "oracle_hero", { stack: startStack, isBot: true, botType: "oracle" });
       table.seatPlayer("frozen_nn", "frozen_nn", { stack: startStack, isBot: true, botType: "neural" });
 
-      const targetBot = new NeuralBot(frozenTarget, 14, seedOffset + st * 97 + 11, 0.025, 0.48, 6);
-      const targetFast = new NeuralBot(frozenTarget, 10, seedOffset + st * 97 + 23, 0.025, 0.48, 4);
+      const targetBot = new NeuralBot(
+        frozenTarget,
+        14,
+        seedOffset + st * 97 + 11,
+        0.025,
+        0.48,
+        6,
+        false,
+        true,
+        0.0,
+        { disableHuPolicy: isSixMax }
+      );
+      const targetFast = new NeuralBot(
+        frozenTarget,
+        10,
+        seedOffset + st * 97 + 23,
+        0.025,
+        0.48,
+        4,
+        false,
+        true,
+        0.0,
+        { disableHuPolicy: isSixMax }
+      );
+
+      const oppBots: Array<BaseBot | null> = [null, targetBot];
+      const fastOppBots: Array<BaseBot | null> = [null, targetFast];
+      if (isSixMax) {
+        const extraKeys = ["cfr", "tag", "lag", "polar_press"];
+        extraKeys.forEach((k, idx) => {
+          const seatNum = idx + 2;
+          table.seatPlayer(`${k}_${seatNum}`, `${k}_${seatNum}`, {
+            stack: startStack,
+            isBot: true,
+            botType: k
+          });
+          oppBots.push(this.buildOppBot(k, seedOffset + st * 97 + 50 + idx * 17, 14, null));
+          fastOppBots.push(this.buildOppBot(k, seedOffset + st * 97 + 80 + idx * 17, 10, null));
+        });
+      }
 
       const exploreA: BaseBot =
         oracle === null
@@ -1720,7 +1833,7 @@ export class TwinNeuralFQITrainer {
               targets[a] =
                 a === 0
                   ? 0.0
-                  : this.rolloutFromBranch(table, 0, a, contHero, [null, targetFast], tracker) / potScale;
+                  : this.rolloutFromBranch(table, 0, a, contHero, fastOppBots, tracker) / potScale;
             }
             fresh.push({ x, legalMask, targets, weight: stBefore === Street.PREFLOP ? 1.15 : 1.25 });
           }
@@ -1733,7 +1846,7 @@ export class TwinNeuralFQITrainer {
             const pick = legIdx[this.rng.nextInt(0, legIdx.length - 1)];
             [act, amt] = neuralActionToConcrete(pick, table, legal);
           } else {
-            [act, amt] = (seatIdx === 0 ? heroExplorer : targetBot).act(table, seatIdx, tracker);
+            [act, amt] = (seatIdx === 0 ? heroExplorer : oppBots[seatIdx]!).act(table, seatIdx, tracker);
           }
 
           try {
@@ -2119,11 +2232,19 @@ export class TwinNeuralFQITrainer {
     seed: number,
     extraOpps?: Record<string, BaseBot>
   ): number {
+    if (lineup.length < 2 || lineup.length > 6) {
+      throw new Error(`Invalid lineup size ${lineup.length}: expected 2..6`);
+    }
     const buildBot = (k: string, bSeed: number): BaseBot => {
-      if (k === "neural") return new NeuralBot(heroSource, 20, bSeed, 0.025, 0.48, 6, false, false);
+      if (k === "neural") {
+        return new NeuralBot(heroSource, 20, bSeed, 0.025, 0.48, 6, false, false, 0.0, {
+          disableHuPolicy: true
+        });
+      }
       if (extraOpps && extraOpps[k]) return extraOpps[k];
       if (k === "cfr") return new CFRBot(this.cfrCheckpoint, 20, bSeed);
       if (k === "tag") return new TAGBot(20, bSeed);
+      if (k === "aggro") return new AggroLeagueBot(bSeed);
       if (k === "trapper") return new RiverTrapBluffBot(bSeed);
       if (k === "redline") return new RedLineManiacBot(bSeed);
       if (k === "stealth") return new StealthCheckRaiseBot(bSeed);
@@ -2167,6 +2288,9 @@ export class TwinNeuralFQITrainer {
         for (const seat of table.seats) {
           if (seat) seat.stack = 2000;
         }
+        for (let seatIdx = 0; seatIdx < bots.length; seatIdx++) {
+          bots[seatIdx].reseedForHand?.(mixSeed(deckSeed, h, seatIdx));
+        }
         table.startHand();
         tracker.onHandStart(table);
         let guard = 0;
@@ -2201,17 +2325,63 @@ export class TwinNeuralFQITrainer {
       return ((chipsA + chipsB) / 20 / (half * 2)) * 100;
     }
 
-    const totalChips = runSession(lineup, 0, seed, seed + 101, hands);
-    return (totalChips / 20 / hands) * 100;
+    const perRotHands = Math.max(40, Math.floor(hands / lineup.length));
+    let totalChips = 0;
+    for (let rot = 0; rot < lineup.length; rot++) {
+      const rotLineup = lineup.map((_, idx) => lineup[(idx - rot + lineup.length) % lineup.length]);
+      totalChips += runSession(rotLineup, rot, seed, seed + 101 + rot * 313, perRotHands);
+    }
+    return (totalChips / 20 / (perRotHands * lineup.length)) * 100;
   }
 
   public evaluatePayoffRow(
     policy: TwinNeuralEnsemble | NeuralPolicyPortfolio,
     oraclePool: TwinNeuralEnsemble[],
     handsPerTable = 1400,
-    seed = 42424
+    seed = 42424,
+    psroTarget: "6max" | "hu" = "6max"
   ): { labels: string[]; values: number[]; avg: number; worst: number } {
-    const scenarios: Array<{ label: string; lineup: string[]; extra?: Record<string, BaseBot> }> = [
+    const scenarios: Array<{ label: string; lineup: string[]; extra?: Record<string, BaseBot> }> =
+      psroTarget === "6max"
+        ? [
+            { label: "6max_base", lineup: ["neural", "cfr", "cfr", "tag", "tag", "lag"] },
+            { label: "6max_polar_aggro", lineup: ["neural", "cfr", "tag", "lag", "polar_press", "aggro"] },
+            { label: "6max_tricky", lineup: ["neural", "tag", "lag", "redline", "stealth", "trapper"] },
+            { label: "6max_loose", lineup: ["neural", "cfr", "tag", "station", "r1", "aggro"] },
+            { label: "6max_4bet", lineup: ["neural", "cfr", "cfr", "polar_press", "fourbet_trap", "lag"] },
+            { label: "6max_push", lineup: ["neural", "cfr", "tag", "pushfold", "station", "fourbet_trap"] },
+            { label: "4max_base", lineup: ["neural", "cfr", "tag", "lag"] },
+            { label: "4max_aggro", lineup: ["neural", "tag", "polar_press", "aggro"] },
+            { label: "huCFR", lineup: ["neural", "cfr"] },
+            { label: "huTAG", lineup: ["neural", "tag"] },
+            { label: "huLAG", lineup: ["neural", "lag"] },
+            { label: "huPolarPress", lineup: ["neural", "polar_press"] },
+            { label: "hu4BetTrap", lineup: ["neural", "fourbet_trap"] },
+            { label: "huRedLine", lineup: ["neural", "redline"] },
+            { label: "huStation", lineup: ["neural", "station"] },
+            { label: "huPushFold", lineup: ["neural", "pushfold"] },
+            {
+              label: "selfSteal3x",
+              lineup: ["neural", "selfSteal3x"],
+              extra: { selfSteal3x: new SelfPreOverrideBot(policy, 0.3, 3.0, 0.99, 0.99, 20, seed + 703, 6) }
+            },
+            {
+              label: "selfIsoLimp10",
+              lineup: ["neural", "selfIsoLimp10"],
+              extra: {
+                selfIsoLimp10: new SelfIsoLimpOversizeBot(
+                  policy,
+                  [8, 10, 12],
+                  0.0,
+                  0.62,
+                  20,
+                  seed + 710,
+                  6
+                )
+              }
+            }
+          ]
+        : [
       { label: "6max", lineup: ["neural", "cfr", "cfr", "tag", "tag", "lag"] },
       { label: "4max", lineup: ["neural", "cfr", "tag", "lag"] },
       { label: "huCFR", lineup: ["neural", "cfr"] },
@@ -2309,11 +2479,19 @@ export class TwinNeuralFQITrainer {
     ];
     oraclePool.forEach((orc, idx) => {
       const key = `oracle_${idx}`;
-      scenarios.push({
-        label: key,
-        lineup: ["neural", key],
-        extra: { [key]: new NeuralBot(orc, 20, seed + 900 + idx * 41, 0.025, 0.42, 0, true) }
-      });
+      scenarios.push(
+        psroTarget === "6max"
+          ? {
+              label: `6max_${key}`,
+              lineup: ["neural", key, "cfr", "tag", "lag", "polar_press"],
+              extra: { [key]: new NeuralBot(orc, 20, seed + 900 + idx * 41, 0.025, 0.42, 0, true) }
+            }
+          : {
+              label: key,
+              lineup: ["neural", key],
+              extra: { [key]: new NeuralBot(orc, 20, seed + 900 + idx * 41, 0.025, 0.42, 0, true) }
+            }
+      );
     });
 
     const labels: string[] = [];
@@ -2335,7 +2513,8 @@ export class TwinNeuralFQITrainer {
     candidates: TwinNeuralEnsemble[],
     oraclePool: TwinNeuralEnsemble[],
     handsPerTable = 1400,
-    seed = 42424
+    seed = 42424,
+    psroTarget: "6max" | "hu" = "6max"
   ): {
     portfolio: NeuralPolicyPortfolio;
     labels: string[];
@@ -2344,28 +2523,96 @@ export class TwinNeuralFQITrainer {
     worstValue: number;
     avgValue: number;
   } {
+    if (candidates.length === 0) {
+      throw new Error("buildMinimaxPortfolio requires at least 1 candidate");
+    }
+
     let labels: string[] = [];
     const payoffMatrix: number[][] = [];
     for (let i = 0; i < candidates.length; i++) {
-      const row = this.evaluatePayoffRow(candidates[i], oraclePool, handsPerTable, seed);
+      const row = this.evaluatePayoffRow(candidates[i], oraclePool, handsPerTable, seed, psroTarget);
       labels = row.labels;
       payoffMatrix.push(row.values);
     }
 
-    const cappedMatrix = payoffMatrix.map((row) => row.map((v) => Math.min(v, 90)));
+    const cleanMatrix = payoffMatrix.map((row) => row.map((v) => (Number.isFinite(v) ? v : 0)));
+    if (labels.length === 0) {
+      return {
+        portfolio: new NeuralPolicyPortfolio([candidates[0].clone()], [1]),
+        labels: [],
+        payoffMatrix: cleanMatrix,
+        mixedValues: [],
+        worstValue: 0,
+        avgValue: 0
+      };
+    }
+
+    const cappedMatrix = cleanMatrix.map((row) => row.map((v) => Math.min(v, 90)));
     const solved = solveMinimaxPortfolio(cappedMatrix, 3500);
 
     const keptPolicies: TwinNeuralEnsemble[] = [];
     const keptWeights: number[] = [];
+    const evalWeights = new Array<number>(candidates.length).fill(0);
+    const keptIndices: number[] = [];
     for (let i = 0; i < candidates.length; i++) {
       if (solved.weights[i] >= 0.025) {
         keptPolicies.push(candidates[i].clone());
         keptWeights.push(solved.weights[i]);
+        keptIndices.push(i);
+        evalWeights[i] = solved.weights[i];
       }
     }
+    const rowScore = (i: number): [number, number] => {
+      let rowMin = Infinity;
+      let rowSum = 0;
+      for (let j = 0; j < cleanMatrix[i].length; j++) {
+        const v = cleanMatrix[i][j];
+        if (v < rowMin) rowMin = v;
+        rowSum += v;
+      }
+      return [rowMin, rowSum / Math.max(1, cleanMatrix[i].length)];
+    };
     if (keptPolicies.length === 0) {
-      keptPolicies.push(candidates[candidates.length - 1].clone());
+      let bestIdx = 0;
+      let bestMin = -Infinity;
+      let bestMean = -Infinity;
+      for (let i = 0; i < cleanMatrix.length; i++) {
+        const [rowMin, rowMean] = rowScore(i);
+        if (rowMin > bestMin || (rowMin === bestMin && rowMean > bestMean)) {
+          bestMin = rowMin;
+          bestMean = rowMean;
+          bestIdx = i;
+        }
+      }
+      keptPolicies.push(candidates[bestIdx].clone());
       keptWeights.push(1);
+      keptIndices.push(bestIdx);
+      evalWeights[bestIdx] = 1;
+    }
+    if (keptPolicies.length === 1 && candidates.length >= 2) {
+      const primaryIdx = keptIndices[0];
+      let runnerIdx = primaryIdx === 0 ? 1 : 0;
+      let bestW = -1;
+      let bestMin = -Infinity;
+      let bestMean = -Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        if (i === primaryIdx) continue;
+        const w = solved.weights[i] ?? 0;
+        const [rowMin, rowMean] = rowScore(i);
+        if (
+          w > bestW + 1e-9 ||
+          (Math.abs(w - bestW) <= 1e-9 && (rowMin > bestMin || (rowMin === bestMin && rowMean > bestMean)))
+        ) {
+          bestW = w;
+          bestMin = rowMin;
+          bestMean = rowMean;
+          runnerIdx = i;
+        }
+      }
+      const floorWeight = Math.max(0.05, bestW);
+      keptPolicies.push(candidates[runnerIdx].clone());
+      keptWeights.push(floorWeight);
+      evalWeights[runnerIdx] = floorWeight;
     }
     const wSum = keptWeights.reduce((a, b) => a + b, 0);
     const normWeights = keptWeights.map((w) => w / Math.max(1e-12, wSum));
@@ -2373,10 +2620,11 @@ export class TwinNeuralFQITrainer {
     const mixedValues: number[] = [];
     let worstValue = Infinity;
     let sum = 0;
+    const evalSum = evalWeights.reduce((a, b) => a + b, 0);
     for (let j = 0; j < labels.length; j++) {
       let val = 0;
       for (let i = 0; i < candidates.length; i++) {
-        val += solved.weights[i] * payoffMatrix[i][j];
+        val += (evalWeights[i] / Math.max(1e-12, evalSum)) * cleanMatrix[i][j];
       }
       mixedValues.push(val);
       if (val < worstValue) worstValue = val;
@@ -2386,7 +2634,7 @@ export class TwinNeuralFQITrainer {
     return {
       portfolio: new NeuralPolicyPortfolio(keptPolicies, normWeights),
       labels,
-      payoffMatrix,
+      payoffMatrix: cleanMatrix,
       mixedValues,
       worstValue,
       avgValue: sum / Math.max(1, mixedValues.length)

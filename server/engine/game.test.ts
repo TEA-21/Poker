@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { cardFromStr, describeHand, evaluateHand } from "./cards";
 import { PokerTable, Street } from "./game";
-import { Rng } from "./rng";
+import { mixSeed, pairedDiffStats, Rng } from "./rng";
 import { CFRBot } from "../bot/cfrBot";
 import { LAGBot, RandomBot, TAGBot } from "../bot/heuristicBot";
 import {
@@ -1875,5 +1875,65 @@ test("Client poker hand rankings catalog and live evaluator cover all 10 ranks p
   assert.equal(evaluateCurrentPlayerHand(["Jh", "Jc"], ["5d", "5s", "7h", "2c", "Kd"])?.rank, 8);
   assert.equal(evaluateCurrentPlayerHand(["Ah", "Ac"], ["Kd", "Js", "7h", "2c", "4d"])?.rank, 9);
   assert.equal(evaluateCurrentPlayerHand(["Kh", "Qc"], ["8d", "7s", "2h", "4c", "9d"])?.rank, 10);
+});
+
+test("Per-hand/seat CRN determinism across 6-max rotations and pairedDiffStats safety", () => {
+  assert.deepEqual(pairedDiffStats([]), { meanBbPer100: 0, seBbPer100: 0 });
+  assert.deepEqual(pairedDiffStats([2.5]), { meanBbPer100: 250, seBbPer100: 0 });
+  const two = pairedDiffStats([3.0, 1.0], [1.0, 1.0]);
+  assert.ok(Math.abs(two.meanBbPer100 - 100) < 1e-9);
+  assert.ok(Math.abs(two.seBbPer100 - 100) < 1e-9);
+
+  const seed = 202608;
+  const runDeal = (rot: number): number[] => {
+    const table = new PokerTable({
+      maxSeats: 6,
+      smallBlind: 10,
+      bigBlind: 20,
+      startingStack: 2000,
+      rng: new Rng(seed)
+    });
+    const bots = Array.from({ length: 6 }, (_, i) => new TAGBot(16, seed + rot * 100 + i));
+    for (let i = 0; i < 6; i++) {
+      table.seatPlayer(`p${i}`, `p${i}`, { stack: 2000, isBot: true });
+    }
+    const tracker = new OpponentTracker();
+    const stacks: number[] = [];
+    for (let h = 0; h < 6; h++) {
+      for (let s = 0; s < 6; s++) {
+        bots[s].reseedForHand(mixSeed(seed, h, s));
+      }
+      for (const s of table.seats) {
+        if (s) s.stack = 2000;
+      }
+      table.startHand();
+      let guard = 0;
+      while (table.street !== Street.SHOWDOWN && table.street !== Street.WAITING && guard < 80) {
+        const idx = table.actionSeat;
+        if (idx < 0) break;
+        const [action, amount] = bots[idx].act(table, idx, tracker);
+        table.applyAction(idx, action, amount);
+        guard += 1;
+      }
+      stacks.push(table.seats[0]!.stack);
+    }
+    return stacks;
+  };
+
+  assert.deepEqual(runDeal(0), runDeal(3));
+});
+
+test("solveMinimaxPortfolio preserves raw negative payoff ordering", () => {
+  const solved = solveMinimaxPortfolio(
+    [
+      [-300, -50],
+      [-95, -80]
+    ],
+    2000
+  );
+  assert.ok(
+    solved.weights[1] > solved.weights[0],
+    `Expected safer row [-95, -80] to dominate [-300, -50], got ${solved.weights}`
+  );
 });
 

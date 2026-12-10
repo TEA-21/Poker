@@ -384,33 +384,56 @@ export class RiverValueNet {
   }
 }
 
-const DEFAULT_RIVER_VALUE_PATH = path.resolve(
-  process.cwd(),
-  "checkpoints/river_value_net.json"
-);
-const riverValueNetCache = new Map<string, RiverValueNet | null>();
+function resolveCheckpointPath(checkpointPath: string | undefined, defaultRelPath: string): string {
+  const raw = checkpointPath ?? defaultRelPath;
+  const envDir = process.env.POKER_CHECKPOINT_DIR?.trim();
+  if (envDir) {
+    if (checkpointPath === undefined) {
+      return path.resolve(envDir, path.basename(defaultRelPath));
+    }
+    const norm = raw.replace(/\\/g, "/");
+    if (
+      norm.startsWith("checkpoints/") ||
+      norm.startsWith("./checkpoints/") ||
+      path.resolve(raw) === path.resolve(process.cwd(), "checkpoints", path.basename(raw))
+    ) {
+      return path.resolve(envDir, path.basename(raw));
+    }
+  }
+  return path.resolve(raw);
+}
+
+interface CachedEntry<T> {
+  mtimeMs: number;
+  size: number;
+  value: T;
+}
+
+const riverValueNetCache = new Map<string, CachedEntry<RiverValueNet>>();
 
 export function clearRiverValueNetCache(): void {
   riverValueNetCache.clear();
 }
 
-export function loadRiverValueNetCached(
-  checkpointPath = DEFAULT_RIVER_VALUE_PATH
-): RiverValueNet | null {
-  const resolvedPath = path.resolve(checkpointPath);
-  if (riverValueNetCache.has(resolvedPath)) {
-    return riverValueNetCache.get(resolvedPath) ?? null;
+export function loadRiverValueNetCached(checkpointPath?: string): RiverValueNet | null {
+  const resolvedPath = resolveCheckpointPath(checkpointPath, "checkpoints/river_value_net.json");
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolvedPath);
+  } catch {
+    riverValueNetCache.delete(resolvedPath);
+    return null;
+  }
+  const existing = riverValueNetCache.get(resolvedPath);
+  if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+    return existing.value;
   }
   try {
-    if (!fs.existsSync(resolvedPath)) {
-      riverValueNetCache.set(resolvedPath, null);
-      return null;
-    }
     const raw = fs.readFileSync(resolvedPath, "utf-8");
     const parsed = JSON.parse(raw) as RiverValueNetWeights;
     if (parsed.version === 1 && parsed.inDim === RIVER_VAL_IN_DIM) {
       const net = RiverValueNet.fromWeights(parsed);
-      riverValueNetCache.set(resolvedPath, net);
+      riverValueNetCache.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, value: net });
       return net;
     }
     return null;

@@ -66,24 +66,25 @@ let cachedAddon: NativeDcfrAddon | null | undefined;
 
 export function loadNativeDcfrAddon(): NativeDcfrAddon | null {
   if (cachedAddon !== undefined) return cachedAddon;
-  try {
-    const addonPath = path.resolve(process.cwd(), "server/bot/native/dcfr_addon.node");
-    if (!fs.existsSync(addonPath)) {
-      cachedAddon = null;
-      return null;
+  const req = createRequire(import.meta.url);
+  const candidates = [
+    path.resolve(process.cwd(), `server/bot/native/dcfr_addon.${process.platform}-${process.arch}.node`),
+    path.resolve(process.cwd(), "server/bot/native/dcfr_addon.node"),
+  ];
+  for (const addonPath of candidates) {
+    try {
+      if (!fs.existsSync(addonPath)) continue;
+      const mod = req(addonPath) as NativeDcfrAddon;
+      if (typeof mod?.evalHand === "function" && typeof mod?.solveSubgame === "function") {
+        cachedAddon = mod;
+        return mod;
+      }
+    } catch {
+      // Skip incompatible platform binaries (e.g. Linux ELF on Windows) and try next candidate
     }
-    const req = createRequire(import.meta.url);
-    const mod = req(addonPath) as NativeDcfrAddon;
-    if (typeof mod?.evalHand === "function" && typeof mod?.solveSubgame === "function") {
-      cachedAddon = mod;
-      return mod;
-    }
-    cachedAddon = null;
-    return null;
-  } catch {
-    cachedAddon = null;
-    return null;
   }
+  cachedAddon = null;
+  return null;
 }
 
 export function isNativeKernelAvailable(): boolean {
